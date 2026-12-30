@@ -30,6 +30,8 @@ final class Editor: ObservableObject {
     @Published private(set) var playhead = 0.0
     @Published private(set) var sourceFrame = 0
     @Published private(set) var still: NSImage?
+    @Published private(set) var loadingStill = false
+    @Published private(set) var stillError: String?
     @Published private(set) var playing = false
 
     let player = AVPlayer()
@@ -42,6 +44,7 @@ final class Editor: ObservableObject {
     private var operation: Task<Void, Never>?
     private var previewTask: Task<Void, Never>?
     private var stillTask: Task<Void, Never>?
+    private var stillURL: URL?
     private var previewURL: URL?
 
     init() {
@@ -165,16 +168,17 @@ final class Editor: ObservableObject {
     func importFiles(_ urls: [URL], kind: ImportKind) {
         guard !urls.isEmpty, busy == nil else { return }
         let tools = tools
-        busy = "Чтение файлов…"
+        busy = "Подготовка импорта…"
         operation = Task { [weak self] in
             defer { self?.finishOperation() }
             do {
-                let (media, errors) = try await Self.background {
-                    var media: [Media] = []
-                    var errors: [String] = []
-                    for url in urls {
-                        try Task.checkCancellation()
-                        do {
+                var media: [Media] = []
+                var errors: [String] = []
+                for (index, url) in urls.enumerated() {
+                    try Task.checkCancellation()
+                    self?.busy = "Импорт \(index + 1)/\(urls.count): \(url.lastPathComponent)"
+                    do {
+                        let item = try await Self.background {
                             guard url.isFileURL else { throw MediaError.invalid("Поддерживаются только локальные файлы.") }
                             let isVideo = kind == .video ||
                                 (kind == .drop && (Project.supportedVideo.contains(url.pathExtension.lowercased()) ||
@@ -183,15 +187,16 @@ final class Editor: ObservableObject {
                             guard isVideo ? !item.frameTimes.isEmpty : !item.audio.isEmpty else {
                                 throw MediaError.invalid(isVideo ? "Видеодорожка не найдена." : "Аудиодорожка не найдена.")
                             }
-                            media.append(item)
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
+                            return item
                         }
+                        media.append(item)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
                     }
-                    return (media, errors)
                 }
+                try Task.checkCancellation()
                 guard let self else { return }
                 let clips = media.filter { !$0.frameTimes.isEmpty }.map(Clip.init)
                 let layers = media.filter(\.frameTimes.isEmpty).map(AudioLayer.init)
@@ -234,12 +239,13 @@ final class Editor: ObservableObject {
             }
         } else {
             stillTask?.cancel()
+            loadingStill = false
         }
     }
 
     func togglePlayback() {
-        if previewMode == .source { usePreview(.timeline) }
         guard previewReady else { return }
+        if previewMode == .source { usePreview(.timeline) }
         if playing { player.pause() }
         else {
             if playhead >= previewDuration - 0.001 { seek(0) }
@@ -264,8 +270,16 @@ final class Editor: ObservableObject {
 
     func selectFrame(_ frame: Int) {
         stillTask?.cancel()
-        still = nil
-        guard let clip, !clip.media.frameTimes.isEmpty else { return }
+        stillError = nil
+        if stillURL != clip?.media.url {
+            still = nil
+            stillURL = clip?.media.url
+        }
+        guard let clip, !clip.media.frameTimes.isEmpty else {
+            loadingStill = false
+            return
+        }
+        loadingStill = true
         sourceFrame = min(max(0, frame), clip.media.frameTimes.count - 1)
         let media = clip.media
         let frame = sourceFrame
@@ -277,9 +291,15 @@ final class Editor: ObservableObject {
                 try Task.checkCancellation()
                 guard let image = NSImage(data: data) else { throw MediaError.invalid("Не удалось прочитать кадр.") }
                 self?.still = image
+                self?.loadingStill = false
             } catch is CancellationError {
                 return
-            } catch { self?.show(error) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.still = nil
+                self?.loadingStill = false
+                self?.stillError = error.localizedDescription
+            }
         }
     }
 

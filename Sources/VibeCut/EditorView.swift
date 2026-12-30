@@ -1,6 +1,27 @@
-import AVKit
+import AVFoundation
 import SwiftUI
 import VibeCutCore
+
+private struct PlayerSurface: NSViewRepresentable {
+    final class Surface: NSView {
+        let videoLayer = AVPlayerLayer()
+
+        override func makeBackingLayer() -> CALayer { videoLayer }
+    }
+
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> Surface {
+        let view = Surface()
+        view.wantsLayer = true
+        view.videoLayer.videoGravity = .resizeAspect
+        return view
+    }
+
+    func updateNSView(_ view: Surface, context: Context) {
+        if view.videoLayer.player !== player { view.videoLayer.player = player }
+    }
+}
 
 struct EditorView: View {
     @ObservedObject var editor: Editor
@@ -22,7 +43,7 @@ struct EditorView: View {
             HStack {
                 if let busy = editor.busy {
                     ProgressView().controlSize(.small)
-                    Text(busy)
+                    Text(busy).lineLimit(1).truncationMode(.middle).help(busy)
                     Button("Отменить", action: editor.cancelOperation)
                 } else {
                     Text(editor.status).lineLimit(1).truncationMode(.middle)
@@ -97,40 +118,65 @@ struct EditorView: View {
                 .labelsHidden()
                 .frame(maxWidth: 240)
                 Spacer()
-                if editor.previewMode == .timeline && !editor.project.clips.isEmpty {
-                    Text(editor.previewStatus).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if !editor.project.clips.isEmpty {
+                    let status = editor.previewMode == .timeline
+                        ? editor.previewStatus : (editor.clip?.media.url.lastPathComponent ?? "")
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(status)
                     Button { editor.refreshPreview(force: true) } label: {
                         Label("Собрать прокси", systemImage: "arrow.clockwise")
                     }
                     .help("Пересобрать таймлайн для просмотра со звуком и эффектами")
+                    .opacity(editor.previewMode == .timeline ? 1 : 0)
+                    .disabled(editor.previewMode != .timeline)
+                    .accessibilityHidden(editor.previewMode != .timeline)
                 }
             }
-            ZStack {
-                Color.black
-                if editor.previewMode == .source, let still = editor.still {
-                    Image(nsImage: still).resizable().scaledToFit()
-                } else if editor.previewMode == .timeline && editor.previewReady {
-                    VideoPlayer(player: editor.player)
-                } else if editor.project.clips.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "film.stack").font(.system(size: 38))
-                        Text("Перетащите видео и аудио").font(.title3.weight(.semibold))
-                        Button("Добавить видео…", action: editor.importVideo)
-                            .disabled(editor.busy != nil)
-                        Text("MP4 · MOV · MKV · AVI · WebM · M4V · FLV · TS · MPEG")
-                            .font(.caption).foregroundStyle(.white.opacity(0.65))
-                    }
-                    .foregroundStyle(.white)
-                } else {
-                    Text(editor.previewMode == .source ? "Чтение исходного кадра…" : "Ожидание превью")
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-            }
-            .frame(minHeight: 220, maxHeight: .infinity)
-            .clipShape(.rect(cornerRadius: 8))
+            .frame(height: 28)
+            Color.black
+                .frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+                .overlay { previewContent }
+                .clipShape(.rect(cornerRadius: 8))
             previewControls
+                .frame(height: 28)
         }
         .padding(12)
+    }
+
+    @ViewBuilder
+    private var previewContent: some View {
+        if editor.project.clips.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "film.stack").font(.system(size: 34))
+                Text("Перетащите видео и аудио").font(.title3.weight(.semibold))
+                Button("Добавить видео…", action: editor.importVideo)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(editor.busy != nil)
+                Text("MP4 · MOV · MKV · AVI · WebM · M4V · FLV · TS · MPEG")
+                    .font(.caption).foregroundStyle(.white.opacity(0.65))
+            }
+            .foregroundStyle(.white)
+        } else if editor.previewMode == .source {
+            if let still = editor.still {
+                Image(nsImage: still).resizable().scaledToFit()
+                    .overlay(alignment: .topTrailing) {
+                        if editor.loadingStill {
+                            ProgressView().controlSize(.small).colorScheme(.dark)
+                                .padding(8).background(.black.opacity(0.75), in: .rect(cornerRadius: 6)).padding(8)
+                        }
+                    }
+            } else if let error = editor.stillError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.white.opacity(0.8)).padding()
+            } else {
+                ProgressView("Чтение исходного кадра…").colorScheme(.dark)
+            }
+        } else if editor.previewReady {
+            PlayerSurface(player: editor.player)
+        } else {
+            Text(editor.previewStatus)
+                .foregroundStyle(.white.opacity(0.75)).multilineTextAlignment(.center).padding()
+        }
     }
 
     private var previewControls: some View {
@@ -138,11 +184,14 @@ struct EditorView: View {
             Button(action: editor.togglePlayback) {
                 Image(systemName: editor.playing ? "pause.fill" : "play.fill")
             }
-            .help("Воспроизвести / пауза (Space)")
+            .accessibilityLabel(editor.playing ? "Пауза" : "Воспроизвести")
+            .help(editor.previewMode == .source ? "Воспроизвести таймлайн (Space)" : "Воспроизвести / пауза (Space)")
             .disabled(!editor.previewReady)
             Button { editor.step(-1) } label: { Image(systemName: "backward.frame") }
+                .accessibilityLabel("Предыдущий кадр")
                 .help("Предыдущий кадр (←)")
             Button { editor.step(1) } label: { Image(systemName: "forward.frame") }
+                .accessibilityLabel("Следующий кадр")
                 .help("Следующий кадр (→)")
             if editor.previewMode == .source, let clip = editor.clip {
                 Slider(value: Binding(get: { Double(editor.sourceFrame) }, set: { editor.selectFrame(Int($0)) }),
