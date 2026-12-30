@@ -238,6 +238,7 @@ struct TimelineView: View {
                     let width = CGFloat(draftProject.timelineDuration(of: clip) * pps)
                     let moving = clipDrag?.id == clip.id && clipDrag?.mode == .move
                     ClipBlock(clip: clip, width: width, pps: pps, selected: editor.selectedClip == clip.id,
+                              inSource: editor.previewMode == .source,
                               thumbnails: thumbnails, waveforms: waveforms)
                         .offset(x: moving ? clipDrag?.dx ?? 0 : 0)
                         .opacity(moving ? 0.85 : 1)
@@ -573,6 +574,8 @@ private struct ClipBlock: View {
     let width: CGFloat
     let pps: Double
     let selected: Bool
+    /// The viewer shows this clip's source frames; the outline turns orange like the source timecode.
+    let inSource: Bool
     let thumbnails: Bool
     let waveforms: Bool
 
@@ -603,7 +606,17 @@ private struct ClipBlock: View {
         }
         .frame(width: inner, height: Metrics.video, alignment: .topLeading)
         .clipShape(shape)
-        .overlay { shape.strokeBorder(selected ? Palette.selection : .black.opacity(0.45), lineWidth: selected ? 2 : 1) }
+        .overlay {
+            shape.strokeBorder(selected ? (inSource ? Color.orange : Palette.selection) : .black.opacity(0.45),
+                               lineWidth: selected ? 2 : 1)
+        }
+        .overlay(alignment: .topTrailing) {
+            if selected && inSource && inner > 60 {
+                Image(systemName: "eye.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(.black)
+                    .padding(3).background(Color.orange, in: .rect(cornerRadius: 3)).padding(4)
+                    .help("Этот клип открыт в режиме «Исходник»")
+            }
+        }
         .frame(width: max(1, width), alignment: .leading)
         .contentShape(Rectangle())
         .onContinuousHover { phase in edgeCursor(phase, width: inner) }

@@ -207,7 +207,10 @@ private struct ViewerView: View {
                 .clipShape(.rect(cornerRadius: 6))
                 .contentShape(Rectangle())
                 .onTapGesture { editor.releaseFocus() }
-            if editor.previewMode == .source, let clip = editor.clip { sourceScrubber(clip) }
+            if editor.previewMode == .source, let clip = editor.clip {
+                sourceScrubber(clip)
+                if editor.cropping { CropBar(editor: editor, draft: editor.cropDraft, clip: clip) }
+            }
             TransportBar(editor: editor, transport: editor.transport)
         }
         .padding(10)
@@ -225,7 +228,9 @@ private struct ViewerView: View {
             Spacer()
             if !editor.project.clips.isEmpty {
                 let status = editor.previewMode == .timeline
-                    ? editor.previewStatus : (editor.clip?.media.url.lastPathComponent ?? "Выберите клип")
+                    ? editor.previewStatus
+                    : editor.clip.map { (editor.cropping ? "Кадрирование: " : "Кадры без эффектов: ") + $0.media.url.lastPathComponent }
+                        ?? "Выберите клип на таймлайне"
                 Text(status).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle).help(status)
                 if editor.previewMode == .timeline && !editor.previewNative {
@@ -269,6 +274,11 @@ private struct ViewerView: View {
             if let still = editor.still {
                 Image(nsImage: still).resizable().scaledToFit()
                     .accessibilityLabel("Исходный кадр")
+                    .overlay {
+                        if editor.cropping, let clip = editor.clip {
+                            CropOverlay(editor: editor, draft: editor.cropDraft, clip: clip)
+                        }
+                    }
                     .overlay(alignment: .topTrailing) {
                         if editor.loadingStill {
                             ProgressView().controlSize(.small).colorScheme(.dark)

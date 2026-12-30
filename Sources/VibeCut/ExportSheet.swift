@@ -7,6 +7,7 @@ struct ExportSheet: View {
     @AppStorage(Feature.advancedEncoding.key) private var advanced = Feature.advancedEncoding.defaultValue
     @AppStorage("export.format") private var format = Output.mp4.rawValue
     @State private var encoders: Set<String>?
+    @State private var sources: [URL: MediaDetails] = [:]
 
     private static let qualities = [(16, "Максимальное"), (18, "Высокое"), (21, "Хорошее"), (26, "Среднее"), (30, "Низкое")]
     private static let bitrates = [64, 96, 128, 160, 192, 256, 320]
@@ -59,10 +60,15 @@ struct ExportSheet: View {
             }
             .padding(20)
         }
-        .frame(width: 500)
+        .frame(width: 520, height: 660)
         .task {
             let tools = MediaTools()
             encoders = await Task.detached { try? tools.encoders() }.value
+        }
+        .task {
+            for url in Set(editor.project.clips.map(\.media.url) + editor.project.layers.map(\.media.url)) {
+                sources[url] = await MediaPreviews.shared.details(url)
+            }
         }
     }
 
@@ -125,18 +131,57 @@ struct ExportSheet: View {
                     }
                 }
             }
+            if let hint = videoHint { Text(hint).font(.caption).foregroundStyle(.secondary) }
         }
         if !settings.lossless {
             Section("Звук") { bitrate }
         }
     }
 
+    @ViewBuilder
     private var bitrate: some View {
         let current = editor.project.encoding.audioKbps
-        return Picker("Битрейт AAC / MP3", selection: encoding(\.audioKbps, "Изменён битрейт аудио")) {
+        Picker("Битрейт AAC / MP3", selection: encoding(\.audioKbps, "Изменён битрейт аудио")) {
             ForEach(Self.bitrates, id: \.self) { Text("\($0) кбит/с").tag($0) }
             if !Self.bitrates.contains(current) { Text("\(current) кбит/с").tag(current) }
         }
+        let audio = usedAudio
+        if !audio.isEmpty {
+            let names = Array(Set(audio.map(Format.audioShort))).sorted()
+            Text("В исходниках: " + names.joined(separator: ", ") + ". Битрейт выше исходного звук не улучшит.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let peak = audio.compactMap(\.bitrate).max() {
+                // The smallest offered bitrate that keeps the best source, capped at 320.
+                let match = Self.bitrates.first { $0 * 1000 >= peak } ?? Self.bitrates.last!
+                if match != current {
+                    Button("Как в исходнике: \(match) кбит/с") {
+                        editor.edit("Изменён битрейт аудио", rebuild: false) { $0.encoding.audioKbps = match }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Audio streams that are heard in the edit, with their source details.
+    private var usedAudio: [MediaDetails.Audio] {
+        let project = editor.project
+        let clips = project.clips.flatMap { clip in
+            clip.audio.enumerated().filter { !$0.element.muted && $0.element.volume > 0 }.compactMap { track in
+                sources[clip.media.url]?.audio.first { $0.id == track.offset }
+            }
+        }
+        let layers = project.layers.filter { !$0.mix.muted && $0.mix.volume > 0 }.compactMap { layer in
+            sources[layer.media.url]?.audio.first { $0.id == layer.stream }
+        }
+        return clips + layers
+    }
+
+    private var videoHint: String? {
+        let videos = Set(editor.project.clips.compactMap { sources[$0.media.url]?.video.first }.map { video in
+            [video.codec.uppercased(), video.width.flatMap { w in video.height.map { "\(w)×\($0)" } }, video.bitrate.map(Format.bitrate)]
+                .compactMap { $0 }.joined(separator: " ")
+        })
+        return videos.isEmpty ? nil : "В исходниках: " + videos.sorted().joined(separator: ", ") + "."
     }
 
     private func available(_ encoder: String) -> Bool { encoders?.contains(encoder) ?? true }

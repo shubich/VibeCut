@@ -37,7 +37,7 @@ public enum NativePreview {
 
     public static func make(_ project: Project) async throws -> AVPlayerItem? {
         guard project.logo == nil, !project.clips.isEmpty, project.clips.allSatisfy({
-            $0.crop == Crop() && $0.stabilization == .none && $0.videoFadeIn == 0 && $0.videoFadeOut == 0
+            $0.stabilization == .none && $0.videoFadeIn == 0 && $0.videoFadeOut == 0
                 && $0.audio.allSatisfy { $0.muted || $0.volume <= 1 }
         }), project.layers.allSatisfy({ $0.mix.muted || $0.mix.volume <= 1 }) else { return nil }
 
@@ -79,7 +79,15 @@ public enum NativePreview {
             case .counterclockwise: angle = -.pi / 2
             }
             let rotated = preferred.concatenating(CGAffineTransform(rotationAngle: angle))
-            let bounds = CGRect(origin: .zero, size: sizeIn).applying(rotated)
+            // Crop values are pixels of the upright frame; the layer crops in the track's own space.
+            let full = CGRect(origin: .zero, size: sizeIn)
+            let upright = full.applying(preferred)
+            let crop = clip.crop
+            let kept = CGRect(x: upright.minX + CGFloat(crop.left), y: upright.minY + CGFloat(crop.top),
+                              width: upright.width - CGFloat(crop.left + crop.right),
+                              height: upright.height - CGFloat(crop.top + crop.bottom))
+            let visible = crop == Crop() ? full : kept.applying(preferred.inverted()).standardized
+            let bounds = visible.applying(rotated)
             guard bounds.width > 0, bounds.height > 0 else { return nil }
             let factor = min(size.width / bounds.width, size.height / bounds.height)
             let transform = rotated
@@ -89,6 +97,7 @@ public enum NativePreview {
                                                  y: (size.height - bounds.height * factor) / 2))
             let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: picture)
             layer.setTransform(transform, at: position)
+            if visible != full { layer.setCropRectangle(visible, at: position) }
             let instruction = AVMutableVideoCompositionInstruction()
             instruction.timeRange = CMTimeRange(start: position, duration: length)
             instruction.layerInstructions = [layer]

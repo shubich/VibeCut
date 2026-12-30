@@ -13,6 +13,12 @@ final class Transport: ObservableObject {
     @Published fileprivate(set) var rate: Float = 0
 }
 
+/// The crop frame while it is being dragged; kept apart so a drag redraws only the overlay.
+@MainActor
+final class CropDraft: ObservableObject {
+    @Published var crop: Crop?
+}
+
 @MainActor
 final class Editor: ObservableObject {
     enum PreviewMode: String, CaseIterable {
@@ -62,9 +68,14 @@ final class Editor: ObservableObject {
     /// Timeline scale as a multiple of "whole project fits the window".
     @Published var zoom = 1.0
     @Published var snapping = true
+    /// The inspector shows project settings instead of the selection.
+    @Published var inspectingProject = false
+    /// The viewer shows the selected clip's source frame with a crop frame to drag.
+    @Published private(set) var cropping = false
 
     let player = AVPlayer()
     let transport = Transport()
+    let cropDraft = CropDraft()
     weak var window: NSWindow?
     private let tools = MediaTools()
     private var timeObserver: Any?
@@ -273,20 +284,54 @@ final class Editor: ObservableObject {
     // MARK: - Selection
 
     func select(_ clip: Clip) {
+        let changed = selectedClip != clip.id
         selectedClip = clip.id
         selectedLayer = nil
-        if previewMode == .source { selectFrame(clip.inFrame) }
+        inspectingProject = false
+        if previewMode == .source, changed { selectFrame(frame(of: clip) ?? clip.inFrame) }
     }
 
     func select(_ layer: AudioLayer) {
+        if cropping { endCrop() }
         selectedLayer = layer.id
         selectedClip = nil
+        inspectingProject = false
         if previewMode == .source { usePreview(.timeline) }
+    }
+
+    /// Opens the selection tab; with nothing selected, picks the clip under the playhead.
+    func inspectSelection() {
+        if !hasSelection, let (clip, _) = frameAtPlayhead() { select(clip) }
+        inspectingProject = !hasSelection
     }
 
     func deselect() {
         selectedClip = nil
         selectedLayer = nil
+        if cropping { endCrop() }
+    }
+
+    // MARK: - Crop
+
+    /// Crop happens on the source frame, before rotation and scaling, like in other editors.
+    func beginCrop() {
+        if clip == nil, let (current, _) = frameAtPlayhead() { select(current) }
+        guard clip != nil, sheet == nil else { return }
+        cropping = true
+        inspectingProject = false
+        usePreview(.source)
+    }
+
+    func endCrop() {
+        guard cropping else { return }
+        cropDraft.crop = nil
+        cropping = false
+        usePreview(.timeline)
+    }
+
+    func setCrop(_ crop: Crop) {
+        guard let clip else { return }
+        change(clip.id, \.crop, crop, title: crop == Crop() ? "Сброшен кроп" : "Кроп клипа")
     }
 
     /// Takes keyboard focus away from text fields so that editing shortcuts reach the timeline.
@@ -382,14 +427,15 @@ final class Editor: ObservableObject {
         if mode == .source {
             player.pause()
             player.currentItem?.cancelPendingSeeks()
-            if let (current, frame) = frameAtPlayhead() {
-                selectedClip = current.id
-                selectedLayer = nil
+            // The source viewer shows the selected clip; only with nothing selected does it take the one under the playhead.
+            if let clip {
+                selectFrame(frame(of: clip) ?? clip.inFrame)
+            } else if let (current, frame) = frameAtPlayhead() {
+                select(current)
                 selectFrame(frame)
-            } else if let clip {
-                selectFrame(clip.inFrame)
             }
         } else {
+            cropping = false
             stillTask?.cancel()
             loadingStill = false
             seek(playhead)
@@ -521,6 +567,12 @@ final class Editor: ObservableObject {
         } else {
             change(clip.id, \.outFrame, frame + 1, title: "Установлена точка выхода")
         }
+    }
+
+    /// The source frame under the playhead, when the playhead is inside `clip`.
+    private func frame(of clip: Clip) -> Int? {
+        guard let (current, frame) = frameAtPlayhead(), current.id == clip.id else { return nil }
+        return frame
     }
 
     private func frameAtPlayhead() -> (Clip, Int)? {
@@ -659,6 +711,7 @@ final class Editor: ObservableObject {
     }
 
     func cancelOperation() { operation?.cancel() }
+
 
     func revealExport() {
         if let lastExport { NSWorkspace.shared.activateFileViewerSelecting([lastExport]) }

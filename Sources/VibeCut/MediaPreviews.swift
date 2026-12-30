@@ -14,6 +14,7 @@ final class MediaPreviews {
     private var pendingImages: [String: Task<NSImage?, Never>] = [:]
     private var sources: [URL: Source] = [:]
     private var waveforms: [String: Task<[Float], Never>] = [:]
+    private var details: [URL: Task<MediaDetails?, Never>] = [:]
 
     /// The frame shown about `seconds` after the first video frame. Callers should round `seconds`
     /// to a coarse grid so that neighbouring tiles and zoom levels share images.
@@ -28,6 +29,20 @@ final class MediaPreviews {
         if images.count > 1500 { images.removeAll() }
         images[key] = image
         return image
+    }
+
+    func details(_ url: URL) async -> MediaDetails? {
+        if let task = details[url] { return await task.value }
+        let tools = tools
+        let task = Task.detached(priority: .userInitiated) { () -> MediaDetails? in
+            do { return try tools.details(url) }
+            catch {
+                NSLog("VibeCut: media details unavailable: %@", error.localizedDescription)
+                return nil
+            }
+        }
+        details[url] = task
+        return await task.value
     }
 
     /// Peaks at 100 per second; empty while the file can't be read.

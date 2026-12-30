@@ -86,6 +86,11 @@ struct VibeCutApp: App {
             Button("Конец клипа на текущем кадре") { editor.mark(false) }
                 .keyboardShortcut("o", modifiers: [])
                 .disabled(editor.project.clips.isEmpty || !editor.canEdit)
+            Button(editor.cropping ? "Завершить кадрирование" : "Кадрировать клип") {
+                editor.cropping ? editor.endCrop() : editor.beginCrop()
+            }
+            .keyboardShortcut("c", modifiers: .shift)
+            .disabled(editor.project.clips.isEmpty || !editor.canEdit)
             Divider()
             Toggle("Прилипание", isOn: $editor.snapping)
                 .keyboardShortcut("n", modifiers: [])
@@ -203,7 +208,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case (51, false) where editor.canEdit, (117, false) where editor.canEdit: editor.deleteSelection()
         case (45, false): editor.snapping.toggle()
         case (6, true): editor.zoom = 1
-        case (53, false): editor.deselect()
+        case (8, true) where ready && editor.canEdit: editor.cropping ? editor.endCrop() : editor.beginCrop()
+        case (53, false): editor.cropping ? editor.endCrop() : editor.deselect()
         default: return false
         }
         return true

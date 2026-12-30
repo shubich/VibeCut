@@ -210,6 +210,14 @@ struct MediaTests {
             project.clips = [head, tail]
             project.layers = [layer]
             #expect(project.editPoints.contains(1.25))
+            let details = try tools.details(source)
+            #expect(details.container.contains("Matroska"))
+            #expect(details.video.first?.width == 160 && details.video.first?.codec == "ffv1")
+            #expect(details.audio.first?.sampleRate == 44100 && details.audio.first?.channels == 1)
+            #expect(details.audio.first?.bitrate == 44100 * 16)
+            let mp3 = dir.appending(path: "music.mp3")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-b:a", "192k", mp3.path], in: dir)
+            #expect(try tools.details(mp3).audio.first?.bitrate == 192_000)
             let encoders = try tools.encoders()
             #expect(encoders.contains("libx264") && encoders.contains("aac") && !encoders.contains("------"))
             let waveform = try tools.waveform(source, stream: 0)
@@ -224,6 +232,106 @@ struct MediaTests {
             #expect(zip(reports.values, reports.values.dropFirst()).allSatisfy { $0 <= $1 })
             #expect(abs(try tools.probe(output).duration - project.duration) < 0.01)
         }
+    }
+
+    @MainActor @Test func nativePreviewCropsLikeTheExport() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "VibeCut-crop-test-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer {
+            do { try FileManager.default.removeItem(at: dir) }
+            catch { Issue.record("Could not remove test directory: \(error)") }
+        }
+        // Black on the left, white on the right; the second file plays the same frames rotated by a display matrix.
+        let plain = dir.appending(path: "plain.mov")
+        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:size=160x180:rate=24:duration=0.5",
+            "-f", "lavfi", "-i", "color=white:size=160x180:rate=24:duration=0.5",
+            "-filter_complex", "[0:v][1:v]hstack", "-c:v", "libx264", "-pix_fmt", "yuv420p", plain.path], in: dir)
+        let rotated = dir.appending(path: "rotated.mov")
+        try tools.run("ffmpeg", ["-v", "error", "-display_rotation", "90", "-i", plain.path, "-c", "copy", rotated.path], in: dir)
+        #expect(try tools.probe(rotated).width == 180)
+
+        func centerOfExport(_ project: Project) throws -> UInt8 {
+            let output = dir.appending(path: "export.mp4")
+            try tools.render(project, to: output, preview: true)
+            let frame = try tools.run("ffmpeg", ["-v", "error", "-i", output.path, "-frames:v", "1",
+                "-pix_fmt", "gray", "-f", "rawvideo", "-"], in: dir)
+            return frame[(project.renderSize().height / 2) * project.renderSize().width + project.renderSize().width / 2]
+        }
+
+        func centerOfPreview(_ project: Project) async throws -> UInt8 {
+            let item = try #require(try await NativePreview.make(project))
+            let reader = try AVAssetReader(asset: item.asset)
+            let output = AVAssetReaderVideoCompositionOutput(videoTracks: try await item.asset.loadTracks(withMediaType: .video),
+                videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            output.videoComposition = item.videoComposition
+            reader.add(output)
+            #expect(reader.startReading())
+            let buffer = try #require(output.copyNextSampleBuffer().flatMap(CMSampleBufferGetImageBuffer))
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let base = try #require(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            let offset = CVPixelBufferGetBytesPerRow(buffer) * (CVPixelBufferGetHeight(buffer) / 2) + CVPixelBufferGetWidth(buffer) / 2 * 4
+            return base[offset + 1]
+        }
+
+        for source in [plain, rotated] {
+            let media = try tools.probe(source)
+            var centers: [UInt8] = []
+            for keepFirstHalf in [true, false] {
+                var clip = Clip(media: media)
+                // Keep one half of the upright picture; for the rotated file that is the top or bottom half.
+                let rotatedSource = source == rotated
+                switch (rotatedSource, keepFirstHalf) {
+                case (false, true): clip.crop.right = 160
+                case (false, false): clip.crop.left = 160
+                case (true, true): clip.crop.bottom = 160
+                case (true, false): clip.crop.top = 160
+                }
+                var project = Project()
+                project.resolution = .hd
+                project.clips = [clip]
+                let exported = try centerOfExport(project)
+                let previewed = try await centerOfPreview(project)
+                #expect(abs(Int(exported) - Int(previewed)) < 40, "\(source.lastPathComponent) \(keepFirstHalf): export \(exported), preview \(previewed)")
+                centers.append(exported)
+            }
+            #expect(abs(Int(centers[0]) - Int(centers[1])) > 150, "\(source.lastPathComponent): crop must pick different halves")
+        }
+    }
+
+    @Test func cropFrameDragsKeepBoundsRatioAndEvenPixels() throws {
+        let media = Media(url: URL(fileURLWithPath: "/tmp/x.mov"), duration: 1, videoStart: 0, fps: 30, timestampTick: nil,
+                          indexedStartPTS: nil, width: 1920, height: 1080, videoStream: 0, frameTimes: [0], audio: [])
+        let clip = Clip(media: media)
+        let frame = CropFrame(clip: clip)
+        #expect(frame.rect == CGRect(x: 0, y: 0, width: 1920, height: 1080))
+
+        // Free drag of the left edge, past the right edge, stops at the minimum width.
+        let squeezed = CropHandle.left.apply(to: frame.rect, delta: CGSize(width: 5000, height: 0), ratio: nil, frame: frame)
+        #expect(squeezed.width == CropFrame.minimum && squeezed.maxX == 1920)
+        // Moving keeps the size and stays inside the picture.
+        let small = CGRect(x: 100, y: 100, width: 400, height: 300)
+        let moved = CropHandle.move.apply(to: small, delta: CGSize(width: 5000, height: -5000), ratio: nil, frame: frame)
+        #expect(moved == CGRect(x: 1520, y: 0, width: 400, height: 300))
+        // A locked corner keeps the ratio and pivots on the opposite corner.
+        let corner = CropHandle.topLeft.apply(to: frame.rect, delta: CGSize(width: 600, height: 10), ratio: 1, frame: frame)
+        #expect(abs(corner.width - corner.height) < 0.001 && corner.maxX == 1920 && corner.maxY == 1080)
+        // A locked edge grows the other dimension around the centre and never leaves the frame.
+        let edge = CropHandle.right.apply(to: CGRect(x: 0, y: 0, width: 960, height: 540), delta: CGSize(width: 2000, height: 0),
+                                          ratio: 16.0 / 9, frame: frame)
+        #expect(edge == CGRect(x: 0, y: 0, width: 1920, height: 1080))
+
+        var square = frame
+        square.rect = frame.largest(1)
+        #expect(square.rect == CGRect(x: 420, y: 0, width: 1080, height: 1080))
+        #expect(square.crop.left == 420 && square.crop.right == 420 && square.crop.top == 0)
+        var odd = frame
+        odd.rect = CGRect(x: 101, y: 3, width: 1001, height: 501)
+        #expect([odd.crop.left, odd.crop.right, odd.crop.top, odd.crop.bottom].allSatisfy { $0 % 2 == 0 })
+        #expect(CropHandle.at(CGPoint(x: 2, y: 2), in: CGRect(x: 0, y: 0, width: 100, height: 100)) == .topLeft)
+        #expect(CropHandle.at(CGPoint(x: 50, y: 98), in: CGRect(x: 0, y: 0, width: 100, height: 100)) == .bottom)
+        #expect(CropHandle.at(CGPoint(x: 50, y: 50), in: CGRect(x: 0, y: 0, width: 100, height: 100)) == .move)
+        #expect(CropHandle.at(CGPoint(x: 300, y: 50), in: CGRect(x: 0, y: 0, width: 100, height: 100)) == nil)
     }
 
     @Test func encodingModes() throws {

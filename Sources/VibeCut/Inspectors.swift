@@ -5,11 +5,14 @@ import VibeCutCore
 /// Shows the selected clip or sound; with nothing selected, or on the second tab, the project.
 struct InspectorView: View {
     @ObservedObject var editor: Editor
-    @State private var showProject = false
+
+    private var showProject: Bool { editor.inspectingProject || !editor.hasSelection }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Инспектор", selection: Binding(get: { showProject || !editor.hasSelection }, set: { showProject = $0 })) {
+            Picker("Инспектор", selection: Binding(get: { showProject }, set: { project in
+                if project { editor.inspectingProject = true } else { editor.inspectSelection() }
+            })) {
                 Text(editor.layer != nil ? "Аудио" : "Клип").tag(false)
                 Text("Проект").tag(true)
             }
@@ -21,8 +24,6 @@ struct InspectorView: View {
             Color.clear.overlay(alignment: .topLeading) { content }
         }
         .background(.background)
-        .onChange(of: editor.selectedClip) { showProject = false }
-        .onChange(of: editor.selectedLayer) { showProject = false }
     }
 
     @ViewBuilder
@@ -55,6 +56,8 @@ struct ClipInspector: View {
                     Text(timecode(editor.project.timelineDuration(of: clip), fps: fps)).monospacedDigit()
                 }
             }
+            SourceInfo(url: clip.media.url,
+                       usedAudio: Set(clip.audio.enumerated().filter { !$0.element.muted }.map(\.offset)))
             Section("Обрезка") {
                 IntegerControl(label: "Первый кадр", value: Binding(get: { clip.inFrame + 1 }, set: {
                     editor.change(clip.id, \.inFrame, $0 - 1, title: "Изменён первый кадр")
@@ -84,14 +87,23 @@ struct ClipInspector: View {
                         ForEach(Stabilization.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                 }
-                DisclosureGroup("Кроп, px") {
+                LabeledContent("Кроп") {
+                    Text(clip.crop == Crop() ? "нет" : CropOverlay.describe(clip.crop, of: clip)).monospacedDigit()
+                }
+                HStack {
+                    Button(editor.cropping ? "Готово" : "Кадрировать в просмотре") {
+                        editor.cropping ? editor.endCrop() : editor.beginCrop()
+                    }
+                    .help("Двигайте рамку и её края прямо на кадре (⇧C)")
+                    if clip.crop != Crop() {
+                        Button("Сбросить") { editor.setCrop(Crop()) }
+                    }
+                }
+                DisclosureGroup("Точные значения, px") {
                     crop("Слева", \.crop.left, max: (clip.media.width ?? 2) - clip.crop.right - 2)
                     crop("Справа", \.crop.right, max: (clip.media.width ?? 2) - clip.crop.left - 2)
                     crop("Сверху", \.crop.top, max: (clip.media.height ?? 2) - clip.crop.bottom - 2)
                     crop("Снизу", \.crop.bottom, max: (clip.media.height ?? 2) - clip.crop.top - 2)
-                    if clip.crop != Crop() {
-                        Button("Сбросить кроп") { editor.change(clip.id, \.crop, Crop(), title: "Сброшен кроп") }
-                    }
                 }
                 fade("Появление", \.videoFadeIn, "Fade in видео")
                 fade("Затухание", \.videoFadeOut, "Fade out видео")
@@ -155,6 +167,7 @@ struct AudioInspector: View {
                     }
                 }
             }
+            SourceInfo(url: layer.media.url, usedAudio: [layer.stream])
             Section("Положение") {
                 NumberControl(label: "Начало на таймлайне, с", value: bind(\.offset, "Сдвинута дорожка"), range: 0...1_000_000)
                 Button("Начать с плейхеда") { editor.change(layer.id, \.offset, editor.playhead, title: "Сдвинута дорожка") }

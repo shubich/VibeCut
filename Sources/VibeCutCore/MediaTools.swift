@@ -208,6 +208,45 @@ public struct MediaTools: Sendable {
         return try work(dir)
     }
 
+    /// Codecs, bitrates and layout of a file, read fresh with FFprobe. Not stored in projects.
+    public func details(_ url: URL) throws -> MediaDetails {
+        let data = try inTemporaryDirectory { dir in
+            try run("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", url.path], in: dir)
+        }
+        let info = try JSONDecoder().decode(Probe.self, from: data)
+        func number(_ text: String?) -> Int? { text.flatMap { Double($0) }.map { Int($0.rounded()) } }
+        // Matroska keeps per-stream bitrates in tags instead of `bit_rate`.
+        func bitrate(_ stream: Probe.Stream) -> Int? {
+            number(stream.bit_rate) ?? number(stream.tags?["BPS"]) ?? number(stream.tags?["BPS-eng"])
+        }
+        let videos = info.streams.filter { $0.codec_type == "video" && $0.disposition?.attached_pic != 1 }
+        let audios = info.streams.filter { $0.codec_type == "audio" }
+        return MediaDetails(
+            container: info.format?.format_long_name ?? info.format?.format_name ?? "—",
+            size: info.format?.size.flatMap { Int64($0) },
+            bitrate: number(info.format?.bit_rate),
+            video: videos.map { stream in
+                MediaDetails.Video(codec: stream.codec_name ?? "?", profile: stream.profile, width: stream.width,
+                                   height: stream.height, fps: rate(stream.avg_frame_rate) ?? rate(stream.r_frame_rate),
+                                   bitrate: bitrate(stream), pixelFormat: stream.pix_fmt,
+                                   bitDepth: number(stream.bits_per_raw_sample), colorSpace: stream.color_space)
+            },
+            audio: audios.enumerated().map { index, stream in
+                var rate = bitrate(stream)
+                // Uncompressed audio often has no bitrate field; it follows from the sample format.
+                if rate == nil, let bits = stream.bits_per_sample, bits > 0, let sampleRate = number(stream.sample_rate),
+                   let channels = stream.channels {
+                    rate = bits * sampleRate * channels
+                }
+                return MediaDetails.Audio(id: index, codec: stream.codec_name ?? "?", profile: stream.profile,
+                                          sampleRate: number(stream.sample_rate), channels: stream.channels,
+                                          layout: stream.channel_layout, bitrate: rate,
+                                          language: stream.tags?["language"].flatMap { $0 == "und" ? nil : $0 },
+                                          title: stream.tags?["title"])
+            },
+            subtitles: info.streams.filter { $0.codec_type == "subtitle" }.count)
+    }
+
     /// Names of the encoders that this FFmpeg build provides, such as `libx264`.
     public func encoders() throws -> Set<String> {
         let listing = try inTemporaryDirectory { dir in try run("ffmpeg", ["-hide_banner", "-nostdin", "-encoders"], in: dir) }
@@ -321,8 +360,11 @@ struct RunProgress {
 private struct Probe: Decodable {
     struct Format: Decodable {
         let format_name: String?
+        let format_long_name: String?
         let duration: String?
         let start_time: String?
+        let size: String?
+        let bit_rate: String?
     }
 
     struct Stream: Decodable {
@@ -330,6 +372,15 @@ private struct Probe: Decodable {
         struct SideData: Decodable { let rotation: Int? }
         let codec_type: String?
         let codec_name: String?
+        let profile: String?
+        let bit_rate: String?
+        let pix_fmt: String?
+        let bits_per_raw_sample: String?
+        let bits_per_sample: Int?
+        let color_space: String?
+        let sample_rate: String?
+        let channels: Int?
+        let channel_layout: String?
         let duration: String?
         let start_pts: Int64?
         let duration_ts: Int64?
@@ -346,4 +397,41 @@ private struct Probe: Decodable {
 
     let streams: [Stream]
     let format: Format?
+}
+
+public struct MediaDetails: Equatable, Sendable {
+    public struct Video: Equatable, Sendable {
+        public let codec: String
+        public let profile: String?
+        public let width: Int?
+        public let height: Int?
+        public let fps: Double?
+        /// Bits per second.
+        public let bitrate: Int?
+        public let pixelFormat: String?
+        public let bitDepth: Int?
+        public let colorSpace: String?
+    }
+
+    public struct Audio: Equatable, Identifiable, Sendable {
+        /// Index among the file's audio streams, as in `AudioStream.id`.
+        public let id: Int
+        public let codec: String
+        public let profile: String?
+        public let sampleRate: Int?
+        public let channels: Int?
+        public let layout: String?
+        /// Bits per second.
+        public let bitrate: Int?
+        public let language: String?
+        public let title: String?
+    }
+
+    public let container: String
+    public let size: Int64?
+    /// Bits per second for the whole file.
+    public let bitrate: Int?
+    public let video: [Video]
+    public let audio: [Audio]
+    public let subtitles: Int
 }
