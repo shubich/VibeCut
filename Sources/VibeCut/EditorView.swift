@@ -34,11 +34,13 @@ struct EditorView: View {
         VStack(spacing: 0) {
             HSplitView {
                 VSplitView {
-                    preview.frame(minWidth: 580, minHeight: 350)
-                    timeline.frame(minHeight: 140, idealHeight: 220)
+                    preview.frame(minWidth: 580, maxWidth: .infinity, minHeight: 350, maxHeight: .infinity)
+                    timeline.frame(maxWidth: .infinity, minHeight: 140, idealHeight: 220, alignment: .topLeading)
                 }
-                inspector.frame(minWidth: 320, idealWidth: 345, maxWidth: 420)
+                .frame(minWidth: 580, maxWidth: .infinity, maxHeight: .infinity)
+                inspector.frame(minWidth: 320, idealWidth: 345, maxWidth: 420, maxHeight: .infinity, alignment: .top)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack {
                 if let busy = editor.busy {
@@ -225,7 +227,7 @@ struct EditorView: View {
                 Text(timecode(editor.project.duration)).monospacedDigit().foregroundStyle(.secondary)
             }
             if editor.project.clips.isEmpty && editor.project.layers.isEmpty {
-                ContentUnavailableView("Таймлайн пуст", systemImage: "film", description: Text("Добавьте первый клип."))
+                emptyPane("Таймлайн пуст", icon: "film", detail: "Добавьте первый клип.")
             } else {
                 if !editor.project.clips.isEmpty { timelineOverview }
                 ScrollView {
@@ -341,6 +343,14 @@ struct EditorView: View {
 
     private enum InspectorTab: String, CaseIterable { case clip = "Клип", layer = "Аудио", project = "Проект" }
 
+    private func emptyPane(_ title: String, icon: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: icon).font(.subheadline.weight(.semibold))
+            Text(detail).font(.callout).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var inspector: some View {
         VStack(spacing: 0) {
             Picker("Инспектор", selection: $tab) {
@@ -350,17 +360,25 @@ struct EditorView: View {
             .pickerStyle(.segmented)
             .padding(12)
             Divider()
-            switch tab {
-            case .clip:
-                if let clip = editor.clip { ClipInspector(editor: editor, clip: clip).id(clip.id) }
-                else { ContentUnavailableView("Нет клипа", systemImage: "scissors", description: Text("Выберите видео на таймлайне.")) }
-            case .layer:
-                if let layer = editor.layer { AudioInspector(editor: editor, layer: layer).id(layer.id) }
-                else { ContentUnavailableView("Нет выбранной дорожки", systemImage: "waveform",
-                                               description: Text("Добавьте или выберите наложенный звук.")) }
-            case .project:
-                ProjectInspector(editor: editor)
+            Color.clear.overlay(alignment: .topLeading) { inspectorContent }
+        }
+        .background(.background)
+    }
+
+    @ViewBuilder
+    private var inspectorContent: some View {
+        switch tab {
+        case .clip:
+            if let clip = editor.clip { ClipInspector(editor: editor, clip: clip).id(clip.id) }
+            else { emptyPane("Нет клипа", icon: "scissors", detail: "Выберите видео на таймлайне.").padding(16) }
+        case .layer:
+            if let layer = editor.layer { AudioInspector(editor: editor, layer: layer).id(layer.id) }
+            else {
+                emptyPane("Нет выбранной дорожки", icon: "waveform", detail: "Добавьте или выберите наложенный звук.")
+                    .padding(16)
             }
+        case .project:
+            ProjectInspector(editor: editor)
         }
     }
 
