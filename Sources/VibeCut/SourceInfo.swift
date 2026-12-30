@@ -49,6 +49,23 @@ struct SourceInfo: View {
     }
 }
 
+extension Project {
+    /// Short edge of the sharpest clip after crop: the most detail any frame size can show.
+    var sharpestSourceEdge: Int? {
+        clips.map { min(($0.media.width ?? 0) - $0.crop.left - $0.crop.right, ($0.media.height ?? 0) - $0.crop.top - $0.crop.bottom) }
+            .filter { $0 > 0 }.max()
+    }
+
+    /// Picker label: "Как в исходнике · 720 × 576" or "1920 × 1080 — больше исходника".
+    func resolutionTitle(_ resolution: Resolution) -> String {
+        let size = frameSize(resolution)
+        let dimensions = "\(size.width) × \(size.height)"
+        if resolution == .source { return "Как в исходнике · " + dimensions }
+        guard let edge = sharpestSourceEdge, Double(min(size.width, size.height)) > Double(edge) * 1.05 else { return dimensions }
+        return dimensions + " — больше исходника"
+    }
+}
+
 enum Format {
     static func bitrate(_ bps: Int) -> String {
         bps >= 1_000_000

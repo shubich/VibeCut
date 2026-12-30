@@ -216,14 +216,11 @@ struct ProjectInspector: View {
         Form {
             Section("Кадр проекта") {
                 Picker("Формат", selection: bind(\.canvas, "Изменён формат кадра")) {
-                    ForEach(Canvas.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(Canvas.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 Picker("Разрешение", selection: bind(\.resolution, "Изменено разрешение")) {
-                    ForEach(Resolution.allCases, id: \.self) { resolution in
-                        let size = project.canvas.size(resolution)
-                        Text("\(size.width) × \(size.height)").tag(resolution)
-                    }
+                    ForEach(Resolution.allCases, id: \.self) { Text(project.resolutionTitle($0)).tag($0) }
                 }
                 Picker("Частота кадров", selection: bind(\.fps, "Изменён FPS")) {
                     Text("Как у первого клипа").tag(0)

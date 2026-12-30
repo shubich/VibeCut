@@ -93,15 +93,17 @@ extension Project {
         next.encoding.codec = available(.hevc) ? .hevc : .h264
         next.encoding.quality = (goal == .transparent ? QualityLevel.transparent : .good).crf(for: next.encoding.codec)
 
-        // Upscaling adds size, not detail: pick the smallest frame that holds the sharpest source.
-        let shortest = clips.map { clip -> Int in
-            let width = (clip.media.width ?? 0) - clip.crop.left - clip.crop.right
-            let height = (clip.media.height ?? 0) - clip.crop.top - clip.crop.bottom
-            return canvas == .square ? max(width, height) : min(width, height)
-        }.max() ?? resolution.rawValue
-        let fitting = Resolution.allCases.first { $0.rawValue >= shortest } ?? .ultraHD
-        let cap = goal == .compact ? Resolution.fullHD : .ultraHD
-        next.resolution = Resolution.allCases.filter { $0.rawValue <= cap.rawValue }.last { $0.rawValue <= fitting.rawValue } ?? .hd
+        // Upscaling adds size, not detail. The source size fits when the first clip is the sharpest;
+        // otherwise take the largest standard frame that the sharpest clip still fills.
+        let edges = clips.map { clip in
+            min((clip.media.width ?? 0) - clip.crop.left - clip.crop.right, (clip.media.height ?? 0) - clip.crop.top - clip.crop.bottom)
+        }
+        let first = edges.first ?? 0, sharpest = edges.max() ?? 0
+        var pick = sharpest <= first ? Resolution.source
+            : Resolution.allCases.last { $0 != .source && $0.rawValue <= sharpest } ?? .source
+        // Compact files stop at 1080p, which is what phones and most screens show anyway.
+        if goal == .compact && (pick == .source ? first : pick.rawValue) > Resolution.fullHD.rawValue { pick = .fullHD }
+        next.resolution = pick
 
         // Higher frame rates than the sources only repeat frames.
         let sourceFPS = clips.compactMap(\.media.fps).max() ?? outputFPS

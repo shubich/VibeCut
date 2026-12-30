@@ -247,7 +247,7 @@ private struct ViewerView: View {
 
     /// The black frame has the project's aspect ratio, so 9:16 edits look like the result.
     private var canvas: some View {
-        let size = editor.project.canvas.size(editor.project.resolution)
+        let size = editor.project.frameSize()
         return ZStack {
             Color.black
             content

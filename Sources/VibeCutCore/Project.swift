@@ -163,21 +163,15 @@ public struct AudioLayer: Codable, Equatable, Identifiable, Sendable {
 }
 
 public enum Canvas: String, Codable, CaseIterable, Sendable {
-    case landscape = "16:9", portrait = "9:16", square = "1:1"
+    /// The first clip's own proportions, like "match first clip" in other editors.
+    case source, landscape = "16:9", portrait = "9:16", square = "1:1"
 
-    public func size(_ resolution: Resolution) -> (width: Int, height: Int) {
-        let short = resolution.rawValue
-        let long = short * 16 / 9
-        switch self {
-        case .landscape: return (long, short)
-        case .portrait: return (short, long)
-        case .square: return (short, short)
-        }
-    }
+    public var title: String { self == .source ? "Как у клипа" : rawValue }
 }
 
 public enum Resolution: Int, Codable, CaseIterable, Sendable {
-    case hd = 720, fullHD = 1080, ultraHD = 2160
+    /// The first clip's pixels, so the default export never upscales.
+    case source = 0, hd = 720, fullHD = 1080, ultraHD = 2160
 }
 
 public enum Scaling: String, Codable, CaseIterable, Sendable {
@@ -230,8 +224,8 @@ public struct Project: Codable, Equatable, Sendable {
     public var version = 1
     public var clips: [Clip] = []
     public var layers: [AudioLayer] = []
-    public var canvas = Canvas.landscape
-    public var resolution = Resolution.fullHD
+    public var canvas = Canvas.source
+    public var resolution = Resolution.source
     public var fps = 0
     public var scaling = Scaling.lanczos
     public var logo: Logo?
@@ -259,8 +253,33 @@ public struct Project: Codable, Equatable, Sendable {
         return Set(points.map { ($0 * 1_000_000).rounded() / 1_000_000 }).sorted()
     }
 
+    /// Upright size of the first clip's file; "as the source" settings follow it.
+    /// Crop is left out on purpose, so cropping doesn't quietly change the size of the whole export.
+    public var sourceSize: (width: Int, height: Int)? {
+        guard let clip = clips.first, let width = clip.media.width, let height = clip.media.height else { return nil }
+        return clip.rotation == .clockwise || clip.rotation == .counterclockwise ? (height, width) : (width, height)
+    }
+
+    /// Output frame for `resolution` (the project's own by default). Standard sizes fix the short edge;
+    /// "as the source" takes the first clip's short edge, or its exact size when the canvas follows it too.
+    public func frameSize(_ resolution: Resolution? = nil) -> (width: Int, height: Int) {
+        let resolution = resolution ?? self.resolution
+        let source = sourceSize ?? (1920, 1080)
+        func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded()) * 2) }
+        if resolution == .source && canvas == .source { return (even(Double(source.width)), even(Double(source.height))) }
+        let aspect: Double
+        switch canvas {
+        case .source: aspect = Double(source.width) / Double(max(1, source.height))
+        case .landscape: aspect = 16 / 9
+        case .portrait: aspect = 9 / 16
+        case .square: aspect = 1
+        }
+        let short = Double(resolution == .source ? min(source.width, source.height) : resolution.rawValue)
+        return aspect >= 1 ? (even(short * aspect), even(short)) : (even(short), even(short / aspect))
+    }
+
     func renderSize(maxLongEdge: Int? = nil) -> (width: Int, height: Int) {
-        let size = canvas.size(resolution)
+        let size = frameSize()
         guard let maxLongEdge, max(size.width, size.height) > maxLongEdge else { return size }
         let factor = Double(maxLongEdge) / Double(max(size.width, size.height))
         return (Int(Double(size.width) * factor / 2) * 2, Int(Double(size.height) * factor / 2) * 2)

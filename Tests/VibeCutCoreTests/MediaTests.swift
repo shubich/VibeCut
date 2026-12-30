@@ -105,6 +105,8 @@ struct MediaTests {
             clip.outFrame = 4
             project.clips = [clip]
             project.fps = 30
+            project.canvas = .landscape
+            project.resolution = .hd
             let output = dir.appending(path: "white.mp4")
             try tools.render(project, to: output, preview: true)
             let first = try tools.run("ffmpeg", ["-v", "error", "-i", output.path, "-map", "0:v",
@@ -293,6 +295,7 @@ struct MediaTests {
                 case (true, false): clip.crop.top = 160
                 }
                 var project = Project()
+                project.canvas = .landscape
                 project.resolution = .hd
                 project.clips = [clip]
                 let exported = try centerOfExport(project)
@@ -302,6 +305,50 @@ struct MediaTests {
             }
             #expect(abs(Int(centers[0]) - Int(centers[1])) > 150, "\(source.lastPathComponent): crop must pick different halves")
         }
+    }
+
+    @Test func frameFollowsTheSourceByDefault() throws {
+        func clip(_ width: Int, _ height: Int) -> Clip {
+            Clip(media: Media(url: URL(fileURLWithPath: "/tmp/\(width)x\(height).mov"), duration: 1, videoStart: 0, fps: 25,
+                              timestampTick: nil, indexedStartPTS: nil, width: width, height: height, videoStream: 0,
+                              frameTimes: [0], audio: []))
+        }
+        // A PAL source keeps its own size: nothing gets upscaled unless asked for.
+        var project = Project()
+        project.clips = [clip(720, 576)]
+        #expect(project.frameSize() == (720, 576))
+        #expect(project.renderSize() == (720, 576))
+        project.clips[0].crop.left = 100
+        #expect(project.frameSize() == (720, 576))
+        project.clips[0].rotation = .clockwise
+        #expect(project.frameSize() == (576, 720))
+        project.clips[0].rotation = .none
+        project.canvas = .landscape
+        #expect(project.frameSize() == (1024, 576))
+        #expect(project.frameSize(.hd) == (1280, 720))
+        project.canvas = .portrait
+        #expect(project.frameSize(.fullHD) == (1080, 1920))
+
+        let none: [URL: MediaDetails] = [:]
+        project.canvas = .source
+        project.resolution = .fullHD
+        #expect(project.recommended(.transparent, sources: none, encoders: nil).resolution == .source)
+        #expect(project.recommended(.compact, sources: none, encoders: nil).resolution == .source)
+        // A sharper clip later in the edit needs a standard frame that holds it; compact stops at 1080p.
+        project.clips.append(clip(3840, 2160))
+        #expect(project.recommended(.transparent, sources: none, encoders: nil).resolution == .ultraHD)
+        #expect(project.recommended(.compact, sources: none, encoders: nil).resolution == .fullHD)
+        project.clips = [clip(720, 576), clip(2560, 1440)]
+        #expect(project.recommended(.transparent, sources: none, encoders: nil).resolution == .fullHD)
+        project.clips = [clip(3840, 2160)]
+        #expect(project.recommended(.compact, sources: none, encoders: nil).resolution == .fullHD)
+
+        // Projects saved before "as the source" existed keep their canvas and resolution.
+        var old = Project()
+        old.canvas = .landscape
+        old.resolution = .fullHD
+        let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(old))
+        #expect(decoded.canvas == .landscape && decoded.resolution == .fullHD)
     }
 
     @Test func cropFrameDragsKeepBoundsRatioAndEvenPixels() throws {
@@ -360,7 +407,7 @@ struct MediaTests {
             let details = [source: try tools.details(source)]
             project.fps = 60
             let transparent = project.recommended(.transparent, sources: details, encoders: nil)
-            #expect(transparent.resolution == .hd && transparent.encoding.codec == .hevc && transparent.fps == 0)
+            #expect(transparent.resolution == .source && transparent.encoding.codec == .hevc && transparent.fps == 0)
             #expect(transparent.encoding.quality == QualityLevel.transparent.crf(for: .hevc))
             #expect(transparent.encoding.audioKbps == 96)
             let fallback = project.recommended(.compact, sources: details, encoders: ["libx264"])

@@ -29,7 +29,7 @@ enum CropAspect: String, CaseIterable, Identifiable {
         case .free: return nil
         case .source: return Double(clip.media.width ?? 1) / Double(max(1, clip.media.height ?? 1))
         case .canvas:
-            let size = project.canvas.size(project.resolution)
+            let size = project.frameSize()
             target = Double(size.width) / Double(size.height)
         case .wide: target = 16 / 9
         case .tall: target = 9 / 16
@@ -185,7 +185,7 @@ struct CropBar: View {
     /// How the cropped picture lands in the project frame: margins and upscaling.
     private func fit(_ crop: Crop) -> some View {
         let project = editor.project
-        let canvas = project.canvas.size(project.resolution)
+        let canvas = project.frameSize()
         var (w, h) = CropOverlay.size(crop, of: clip)
         if clip.rotation == .clockwise || clip.rotation == .counterclockwise { swap(&w, &h) }
         let scale = min(Double(canvas.width) / Double(max(1, w)), Double(canvas.height) / Double(max(1, h)))

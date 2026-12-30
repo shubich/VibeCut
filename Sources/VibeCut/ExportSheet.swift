@@ -73,7 +73,7 @@ struct ExportSheet: View {
 
     /// What will come out: frame, rate, codec, length and expected size, next to what went in.
     private var header: some View {
-        let size = project.canvas.size(project.resolution)
+        let size = project.frameSize()
         let fps = project.outputFPS.formatted(.number.precision(.fractionLength(0...2)))
         let length = timecode(project.duration, fps: project.outputFPS)
         let settings = project.encoding
@@ -109,17 +109,20 @@ struct ExportSheet: View {
 
     private var presetSection: some View {
         let current = project.matchingPreset
+        let untouched = project.canvas == .source && project.resolution == .source && project.fps == 0 && project.encoding == Encoding()
         return Section("Пресет") {
             Picker("Пресет", selection: Binding(get: { current?.rawValue ?? "" }, set: { value in
                 guard let preset = Preset(rawValue: value) else { return }
                 editor.edit("Пресет: \(preset.rawValue)") { $0.apply(preset) }
             })) {
-                Text("Свои настройки").tag("")
+                Text(untouched ? "По исходнику" : "Свои настройки").tag("")
                 ForEach(Preset.allCases.filter { advanced || $0 != .lossless || current == .lossless }, id: \.self) {
                     Text($0.rawValue).tag($0.rawValue)
                 }
             }
-            Text(current?.summary ?? "Настройки изменены вручную. Пресет меняет формат кадра, разрешение, FPS, качество и звук.")
+            Text(current?.summary ?? (untouched
+                ? "Кадр, разрешение и FPS как у первого клипа, H.264 высокого качества. Пресет меняет и формат кадра."
+                : "Настройки изменены вручную. Пресет меняет формат кадра, разрешение, FPS, качество и звук."))
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -170,11 +173,14 @@ struct ExportSheet: View {
     private func reasons(for next: Project) -> [String] {
         var lines: [String] = []
         let sharpest = sourceSize
-        if next.resolution != project.resolution {
-            let from = project.canvas.size(project.resolution), to = next.canvas.size(next.resolution)
-            let why = next.resolution.rawValue < project.resolution.rawValue
+        let from = project.frameSize(), to = next.frameSize()
+        if from != to {
+            let why = min(to.width, to.height) < min(from.width, from.height)
                 ? "исходники \(sharpest), увеличение добавит вес, а не детали" : "сохранит детали исходников \(sharpest)"
-            lines.append("Разрешение \(from.width)×\(from.height) → \(to.width)×\(to.height): \(why)")
+            let target = next.resolution == .source ? "как в исходнике \(to.width)×\(to.height)" : "\(to.width)×\(to.height)"
+            lines.append("Разрешение \(from.width)×\(from.height) → \(target): \(why)")
+        } else if next.resolution != project.resolution, next.resolution == .source {
+            lines.append("Разрешение «как в исходнике»: при смене первого клипа кадр не станет больше исходника")
         }
         if next.fps != project.fps { lines.append("FPS как у исходников: лишние кадры были бы копиями") }
         let level = QualityLevel.exact(next.encoding.quality, codec: next.encoding.codec)?.title.lowercased() ?? "CRF \(next.encoding.quality)"
@@ -199,11 +205,13 @@ struct ExportSheet: View {
     private var videoSection: some View {
         let settings = project.encoding
         Section("Видео") {
+            Picker("Формат кадра", selection: projectBinding(\.canvas, "Изменён формат кадра")) {
+                ForEach(Canvas.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .help("«Как у клипа» повторяет пропорции первого клипа; вместе с разрешением «Как в исходнике» — его точный размер")
             Picker("Разрешение", selection: projectBinding(\.resolution, "Изменено разрешение")) {
-                ForEach(Resolution.allCases, id: \.self) { resolution in
-                    let size = project.canvas.size(resolution)
-                    Text("\(size.width) × \(size.height)").tag(resolution)
-                }
+                ForEach(Resolution.allCases, id: \.self) { Text(project.resolutionTitle($0)).tag($0) }
             }
             if let warning = upscaleWarning {
                 Text(warning).font(.caption).foregroundStyle(.orange)
@@ -340,11 +348,10 @@ struct ExportSheet: View {
     }
 
     private var upscaleWarning: String? {
-        let short = project.clips.map { clip in
-            min((clip.media.width ?? 0) - clip.crop.left - clip.crop.right, (clip.media.height ?? 0) - clip.crop.top - clip.crop.bottom)
-        }.max() ?? 0
-        guard short > 0, project.canvas != .square, Double(project.resolution.rawValue) > Double(short) * 1.1 else { return nil }
-        return "Больше исходников (\(sourceSize)): картинка будет растянута, файл тяжелее, а деталей не прибавится."
+        let frame = project.frameSize()
+        guard let edge = project.sharpestSourceEdge, Double(min(frame.width, frame.height)) > Double(edge) * 1.05 else { return nil }
+        return "Больше исходников (\(sourceSize)): картинка будет растянута, файл тяжелее, а деталей не прибавится. "
+            + "Выберите «Как в исходнике»."
     }
 
     /// Bytes of the source material the edit actually uses, prorated by the used length of each file.
