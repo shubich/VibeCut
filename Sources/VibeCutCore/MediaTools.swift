@@ -228,6 +228,7 @@ public struct MediaTools: Sendable {
         }
         let videos = info.streams.filter { $0.codec_type == "video" && $0.disposition?.attached_pic != 1 }
         let audios = info.streams.filter { $0.codec_type == "audio" }
+        let length = Double(info.format?.duration ?? "") ?? 0
         return MediaDetails(
             container: info.format?.format_long_name ?? info.format?.format_name ?? "—",
             size: info.format?.size.flatMap { Int64($0) },
@@ -249,9 +250,41 @@ public struct MediaTools: Sendable {
                                           sampleRate: number(stream.sample_rate), channels: stream.channels,
                                           layout: stream.channel_layout, bitrate: rate,
                                           language: stream.tags?["language"].flatMap { $0 == "und" ? nil : $0 },
-                                          title: stream.tags?["title"])
+                                          title: stream.tags?["title"],
+                                          identicalChannels: stream.channels == 2 ? try? sameChannels(url, stream: index, length: length) : nil)
             },
             subtitles: info.streams.filter { $0.codec_type == "subtitle" }.count)
+    }
+
+    /// Compares the left−right difference with the signal in three 10-second pieces. Channels that differ
+    /// by less than 50 dB below the signal are the same recording twice. Nil when every piece is silent.
+    func sameChannels(_ url: URL, stream: Int, length: Double) throws -> Bool? {
+        let starts = length > 40 ? [0.1, 0.5, 0.9].map { max(0, length * $0 - 5) } : [0]
+        var heard = false
+        for start in starts {
+            let levels = try inTemporaryDirectory { dir -> (Double, Double)? in
+                func meter(_ mix: String, _ file: String) -> String {
+                    "pan=mono|c0=\(mix),astats=metadata=1:measure_perchannel=none:measure_overall=RMS_level,"
+                        + "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=\(file)"
+                }
+                try run("ffmpeg", ["-v", "error", "-nostdin", "-ss", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), start),
+                    "-t", "10", "-i", url.path, "-filter_complex",
+                    "[0:a:\(stream)]asplit[a][b];[a]\(meter("c0-c1", "difference.txt"))[x];[b]\(meter("0.5*c0+0.5*c1", "signal.txt"))[y]",
+                    "-map", "[x]", "-map", "[y]", "-f", "null", "-"], in: dir)
+                func last(_ file: String) -> Double? {
+                    (try? String(contentsOf: dir.appending(path: file), encoding: .utf8))?
+                        .split(whereSeparator: \.isNewline).last { $0.hasPrefix("lavfi.astats") }
+                        .flatMap { $0.split(separator: "=").last }.flatMap { Double($0) }
+                }
+                guard let difference = last("difference.txt"), let signal = last("signal.txt") else { return nil }
+                return (difference, signal)
+            }
+            // -inf means digital silence on that side of the comparison.
+            guard let (difference, signal) = levels, signal.isFinite, signal > -70 else { continue }
+            heard = true
+            if difference.isFinite && difference > signal - 50 { return false }
+        }
+        return heard ? true : nil
     }
 
     /// Names of the encoders that this FFmpeg build provides, such as `libx264`.
@@ -446,6 +479,8 @@ public struct MediaDetails: Equatable, Sendable {
         public let bitrate: Int?
         public let language: String?
         public let title: String?
+        /// Two channels carrying the same signal, as tape transfers often do; nil when not stereo or silent.
+        public let identicalChannels: Bool?
     }
 
     public let container: String

@@ -197,6 +197,9 @@ struct ExportSheet: View {
         } else {
             lines.append("\(next.encoding.codec.rawValue), качество «\(level)»")
         }
+        if next.encoding.mono && !project.encoding.mono {
+            lines.append("Моно: каналы в исходниках одинаковые, звук не изменится, а места нужно вдвое меньше")
+        }
         if next.encoding.audioKbps != project.encoding.audioKbps {
             lines.append("Звук \(next.encoding.audioKbps) кбит/с: " + (next.encoding.audioKbps < project.encoding.audioKbps
                 ? "больше исходного битрейта звук лучше не станет" : "не хуже исходников"))
@@ -302,11 +305,36 @@ struct ExportSheet: View {
     @ViewBuilder
     private var bitrate: some View {
         let current = project.encoding.audioKbps
+        let audio = usedAudio
+        let fakeStereo = !audio.isEmpty && audio.allSatisfy { $0.channels == 1 || $0.identicalChannels == true }
+        Picker("Каналы", selection: encoding(\.mono, "Изменено число каналов")) {
+            Text("Стерео").tag(false)
+            Text("Моно").tag(true)
+        }
+        .pickerStyle(.segmented)
+        if fakeStereo && !project.encoding.mono {
+            HStack(alignment: .top) {
+                Text("В исходниках левый и правый каналы одинаковые: это моно, записанное как стерео. "
+                     + "В моно звук тот же, а места нужно вдвое меньше.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Сделать моно") {
+                    editor.edit("Звук в моно", rebuild: false) { project in
+                        project.encoding.mono = true
+                        // Half the bits carry the same single channel.
+                        let half = max(96, project.encoding.audioKbps / 2)
+                        project.encoding.audioKbps = Project.audioBitrates.first { $0 >= half } ?? 128
+                    }
+                }
+            }
+        } else if project.encoding.mono && !fakeStereo && !audio.isEmpty {
+            Text("В исходниках настоящее стерео: при сведении в моно пропадёт разница между левым и правым каналом.")
+                .font(.caption).foregroundStyle(.orange)
+        }
         Picker("Битрейт AAC / MP3", selection: encoding(\.audioKbps, "Изменён битрейт аудио")) {
             ForEach(Project.audioBitrates, id: \.self) { Text("\($0) кбит/с").tag($0) }
             if !Project.audioBitrates.contains(current) { Text("\(current) кбит/с").tag(current) }
         }
-        let audio = usedAudio
         if !audio.isEmpty {
             let names = Array(Set(audio.map(Format.audioShort))).sorted()
             Text("В исходниках: " + names.joined(separator: ", ") + ". Битрейт выше исходного звук не улучшит.")

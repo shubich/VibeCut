@@ -207,8 +207,27 @@ public struct Encoding: Codable, Equatable, Sendable {
     public var lossless = false
     public var twoPass = false
     public var targetMiB = 50.0
+    /// One channel in the output. Tape transfers are often mono stored as identical left and right.
+    public var mono = false
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case codec, hardware, quality, audioKbps, lossless, twoPass, targetMiB, mono
+    }
+
+    // Projects saved before the channel setting existed are stereo.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        codec = try values.decode(Codec.self, forKey: .codec)
+        hardware = try values.decode(Bool.self, forKey: .hardware)
+        quality = try values.decode(Int.self, forKey: .quality)
+        audioKbps = try values.decode(Int.self, forKey: .audioKbps)
+        lossless = try values.decode(Bool.self, forKey: .lossless)
+        twoPass = try values.decode(Bool.self, forKey: .twoPass)
+        targetMiB = try values.decode(Double.self, forKey: .targetMiB)
+        mono = try values.decodeIfPresent(Bool.self, forKey: .mono) ?? false
+    }
 }
 
 public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
@@ -298,7 +317,10 @@ public struct Project: Codable, Equatable, Sendable {
     }
 
     public mutating func apply(_ preset: Preset) {
+        // Channels follow the sources, not the destination, so presets keep them.
+        let mono = encoding.mono
         encoding = Encoding()
+        encoding.mono = mono
         switch preset {
         case .telegram:
             canvas = .landscape; resolution = .hd; fps = 30

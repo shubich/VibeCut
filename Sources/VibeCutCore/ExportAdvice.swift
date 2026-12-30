@@ -128,9 +128,12 @@ extension Project {
             guard !layer.mix.muted, layer.mix.volume > 0 else { return nil }
             return sources[layer.media.url]?.audio.first { $0.id == layer.stream }
         }
-        // AAC at 256 kbit/s is transparent for almost anything; lossy sources need no more than they had.
+        // Identical channels lose nothing as mono, and one channel needs half the bits.
+        next.encoding.mono = !streams.isEmpty && streams.allSatisfy { $0.channels == 1 || $0.identicalChannels == true }
+        // AAC at 256 kbit/s stereo or 128 mono is transparent for almost anything; lossy sources need no more than they had.
         let peak = streams.compactMap(\.bitrate).max().map { $0 / 1000 } ?? 160
-        let wanted = goal == .transparent ? min(256, peak) : min(128, peak)
+        let ceiling = next.encoding.mono ? (goal == .transparent ? 128 : 96) : (goal == .transparent ? 256 : 128)
+        let wanted = min(ceiling, peak)
         next.encoding.audioKbps = Project.audioBitrates.first { $0 >= wanted } ?? 320
         return next
     }
@@ -174,7 +177,7 @@ extension MediaTools {
     public func estimateSize(_ project: Project, as output: Output) throws -> Int64 {
         let duration = project.duration
         switch output {
-        case .wav: return Int64(duration * 48_000 * 2 * 2)
+        case .wav: return Int64(duration * 48_000 * 2 * (project.encoding.mono ? 1 : 2))
         case .mp3: return Int64(duration * Double(project.encoding.audioKbps) * 1000 / 8)
         case .mp4:
             if project.encoding.twoPass && !project.encoding.lossless {

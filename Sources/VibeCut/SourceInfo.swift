@@ -86,8 +86,8 @@ enum Format {
     }
 
     static func audio(_ audio: MediaDetails.Audio) -> String {
-        let first = [codec(audio.codec, audio.profile), audio.sampleRate.map(sampleRate),
-                     channels(audio.layout, audio.channels), audio.bitrate.map(bitrate)]
+        let layout = channels(audio.layout, audio.channels).map { audio.identicalChannels == true ? $0 + " (каналы одинаковые)" : $0 }
+        let first = [codec(audio.codec, audio.profile), audio.sampleRate.map(sampleRate), layout, audio.bitrate.map(bitrate)]
         let second = [audio.language, audio.title]
         return [first, second].map { $0.compactMap { $0 }.joined(separator: " · ") }.filter { !$0.isEmpty }.joined(separator: "\n")
     }

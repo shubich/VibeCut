@@ -162,6 +162,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
         }
+        debugSheet()
+    }
+
+    // TEMP-DEBUG-HOOK
+    private func debugSheet() {
+        guard let files = ProcessInfo.processInfo.environment["VIBECUT_IMPORT"] else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            self.editor?.importFiles(files.split(separator: ":").map { URL(fileURLWithPath: String($0)) }, kind: .auto)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.editor?.sheet = .export }
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 9) {
+            guard let root = self.editor?.window?.attachedSheet?.contentView?.superview else { exit(1) }
+            for case let scroll as NSScrollView in views(root) { scroll.documentView?.scroll(NSPoint(x: 0, y: 5000)) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 11) {
+            guard let root = self.editor?.window?.attachedSheet?.contentView?.superview,
+                  let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds) else { exit(1) }
+            root.cacheDisplay(in: root.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/vc/mono.png"))
+            exit(0)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

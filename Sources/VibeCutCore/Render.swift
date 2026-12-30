@@ -128,6 +128,7 @@ extension MediaTools {
                     picture = graph.add(picture + mark, ["overlay=\(coords):eof_action=repeat"])
                 }
                 let settings = preview ? Encoding() : project.encoding
+                if settings.mono { audioMap += ["-ac", "1"] }
                 if reference {
                     try run("ffmpeg", base + inputs + ["-filter_complex", graph.expression, "-map", picture]
                         + ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
@@ -162,6 +163,7 @@ extension MediaTools {
                 }
             } else {
                 audioMap += output == .mp3 ? ["-c:a", "libmp3lame", "-b:a", "\(project.encoding.audioKbps)k"] : ["-c:a", "pcm_s16le"]
+                if project.encoding.mono { audioMap += ["-ac", "1"] }
                 try run("ffmpeg", base + inputs + ["-filter_complex", graph.expression] + audioMap
                     + ["-map_metadata", "-1", "-f", output.rawValue, pending.path], in: dir, progress: pass(total))
             }

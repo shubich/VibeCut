@@ -334,6 +334,47 @@ struct MediaTests {
         #expect(scores[0] > scores[1], "\(scores)")
     }
 
+    @Test func monoStoredAsStereoExportsAsMono() throws {
+        try tools.inTemporaryDirectory { dir in
+            // Left and right identical, like a tape transfer; then a real stereo file with different tones.
+            let twin = dir.appending(path: "twin.mp4")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=50",
+                "-f", "lavfi", "-i", "sine=frequency=330:duration=50", "-filter_complex", "[1:a]pan=stereo|c0=c0|c1=c0[a]",
+                "-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-c:a", "aac", "-b:a", "256k", twin.path], in: dir)
+            let wide = dir.appending(path: "wide.wav")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=3", "-f", "lavfi", "-i", "sine=f=660:d=3",
+                "-filter_complex", "[0][1]join=inputs=2:channel_layout=stereo", wide.path], in: dir)
+            let single = dir.appending(path: "single.wav")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=d=2", single.path], in: dir)
+            let twinDetails = try tools.details(twin)
+            #expect(twinDetails.audio.first?.identicalChannels == true)
+            #expect(try tools.details(wide).audio.first?.identicalChannels == false)
+            #expect(try tools.details(single).audio.first?.identicalChannels == nil)
+
+            var project = Project()
+            project.clips = [Clip(media: try tools.probe(twin))]
+            let advice = project.recommended(.transparent, sources: [twin: twinDetails], encoders: nil)
+            #expect(advice.encoding.mono && advice.encoding.audioKbps == 128)
+            var preset = advice
+            preset.apply(.telegram)
+            #expect(preset.encoding.mono && preset.matchingPreset == .telegram)
+
+            project.encoding.mono = true
+            project.clips[0].outFrame = 50
+            for output in [Output.mp4, .mp3, .wav] {
+                let file = dir.appending(path: "mono.\(output.rawValue)")
+                try tools.render(project, to: file, as: output)
+                #expect(try tools.details(file).audio.first?.channels == 1, "\(output)")
+            }
+            #expect(try tools.estimateSize(project, as: .wav) == Int64(project.duration * 96_000))
+
+            // Projects saved before the channel setting existed stay stereo.
+            var legacy = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(Encoding())) as? [String: Any])
+            legacy["mono"] = nil
+            #expect(try JSONDecoder().decode(Encoding.self, from: JSONSerialization.data(withJSONObject: legacy)).mono == false)
+        }
+    }
+
     @Test func frameFollowsTheSourceByDefault() throws {
         func clip(_ width: Int, _ height: Int) -> Clip {
             Clip(media: Media(url: URL(fileURLWithPath: "/tmp/\(width)x\(height).mov"), duration: 1, videoStart: 0, fps: 25,
