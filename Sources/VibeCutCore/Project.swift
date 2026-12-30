@@ -5,6 +5,7 @@ public struct Media: Codable, Equatable, Sendable {
     public let duration: Double
     public let videoStart: Double
     public let fps: Double?
+    public let timestampTick: Double?
     public let width: Int?
     public let height: Int?
     public let videoStream: Int
@@ -174,7 +175,11 @@ public struct Project: Codable, Equatable, Sendable {
     public var outputFPS: Double { fps == 0 ? (clips.first?.media.fps ?? 30) : Double(fps) }
 
     public func outputFrames(of clip: Clip) -> Int {
-        max(1, Int((clip.duration * outputFPS - 0.0001).rounded(.up)))
+        let frames = clip.duration * outputFPS
+        let nearest = frames.rounded()
+        // Container time bases can round a single 24 fps frame to 41 or 42 ms.
+        let tolerance = min(0.25, ((clip.media.timestampTick ?? 0) + 0.000_002) * outputFPS / clip.speed)
+        return max(1, Int(abs(frames - nearest) <= tolerance ? nearest : frames.rounded(.up)))
     }
 
     public func timelineDuration(of clip: Clip) -> Double {
@@ -215,6 +220,7 @@ public struct Project: Codable, Equatable, Sendable {
             guard media.url.isFileURL, let width = media.width, let height = media.height,
                   (2...32768).contains(width), (2...32768).contains(height),
                   let fps = media.fps, fps > 0, fps <= 1000,
+                  media.timestampTick.map({ $0.isFinite && $0 > 0 }) != false,
                   (0.5...4).contains(clip.speed),
                   clip.inFrame >= 0, clip.outFrame > clip.inFrame, clip.outFrame <= media.frameTimes.count,
                   media.videoStream >= 0, media.videoStart.isFinite, media.videoStart >= 0,

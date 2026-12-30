@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import VibeCutCore
@@ -37,6 +38,13 @@ struct MediaTests {
             project.canvas = .portrait
             project.resolution = .hd
             project.fps = 60
+            #expect(project.outputFrames(of: clip) == 15)
+            var unretimed = Project()
+            singleFrame.speed = 1
+            singleFrame.inFrame = 0
+            singleFrame.outFrame = 1
+            unretimed.clips = [singleFrame]
+            #expect(unretimed.outputFrames(of: singleFrame) == 1)
             var layer = AudioLayer(media: try tools.probe(source, indexVideo: false))
             layer.stream = 1
             layer.offset = 0.05
@@ -123,5 +131,60 @@ struct MediaTests {
             try tools.render(project, to: result)
             #expect(try tools.probe(result).frameTimes.count == 24)
         }
+    }
+
+    @Test func importsPopularContainers() throws {
+        try tools.inTemporaryDirectory { dir in
+            let formats = [
+                ("mp4", "mp4", "libx264"), ("mov", "mov", "libx264"), ("mkv", "matroska", "libx264"),
+                ("avi", "avi", "mpeg4"), ("webm", "webm", "libvpx-vp9"), ("m4v", "mp4", "libx264"),
+                ("flv", "flv", "libx264"), ("ts", "mpegts", "mpeg2video"), ("mpeg", "mpeg", "mpeg2video")
+            ]
+            for (ext, container, codec) in formats {
+                let file = dir.appending(path: "video.\(ext)")
+                try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25:duration=0.48",
+                    "-c:v", codec, "-f", container, file.path], in: dir)
+                let media = try tools.probe(file)
+                #expect(media.frameTimes.count == 12, "\(ext)")
+                #expect(media.width == 160, "\(ext)")
+            }
+        }
+    }
+
+    @MainActor @Test func nativePreviewComposesTrimmedClipsWithSound() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "VibeCut-native-test-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer {
+            do { try FileManager.default.removeItem(at: dir) }
+            catch { Issue.record("Could not remove test directory: \(error)") }
+        }
+        let source = dir.appending(path: "clip.mp4")
+        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", source.path], in: dir)
+        let media = try tools.probe(source)
+        var project = Project()
+        var clip = Clip(media: media)
+        clip.inFrame = 6
+        clip.outFrame = 18
+        clip.speed = 2
+        project.canvas = .portrait
+        project.clips = [clip, Clip(media: media)]
+        let item = try #require(try await NativePreview.make(project))
+        let duration = try await item.asset.load(.duration)
+        #expect(abs(duration.seconds - 1.25) < 0.000_01)
+        #expect(item.videoComposition?.renderSize == CGSize(width: 360, height: 640))
+        #expect(item.videoComposition?.instructions.count == 2)
+        #expect(item.audioMix?.inputParameters.count == 2)
+
+        let reader = try AVAssetReader(asset: item.asset)
+        let tracks = try await item.asset.loadTracks(withMediaType: .video)
+        let output = AVAssetReaderVideoCompositionOutput(videoTracks: tracks, videoSettings: nil)
+        output.videoComposition = item.videoComposition
+        reader.add(output)
+        #expect(reader.startReading())
+        var frames = 0
+        while output.copyNextSampleBuffer() != nil { frames += 1 }
+        #expect(frames == 30)
+        #expect(reader.status == .completed)
     }
 }

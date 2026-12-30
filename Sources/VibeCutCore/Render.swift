@@ -163,7 +163,7 @@ extension MediaTools {
             let hevc = settings.codec == .hevc
             let tag = hevc ? ["-tag:v", "hvc1"] : []
             if settings.hardware {
-                let hardwareQuality = String((100 - 100 * Double(settings.quality) / 51).rounded(.down))
+                let hardwareQuality = String(max(1, Int(100 - 100 * Double(settings.quality) / 51)))
                 return ["-c:v", hevc ? "hevc_videotoolbox" : "h264_videotoolbox", "-allow_sw", "0", "-q:v", hardwareQuality] + tag
             }
             return ["-c:v", hevc ? "libx265" : "libx264", "-preset", "fast"]

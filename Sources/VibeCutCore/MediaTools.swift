@@ -85,7 +85,7 @@ public struct MediaTools: Sendable {
             guard duration.isFinite, duration > 0, !frameTimes.isEmpty || !audio.isEmpty else {
                 throw MediaError.invalid("Файл не содержит читаемого видео или аудио: \(url.lastPathComponent).")
             }
-            return Media(url: url, duration: duration, videoStart: videoStart, fps: fps,
+            return Media(url: url, duration: duration, videoStart: videoStart, fps: fps, timestampTick: rate(video?.time_base),
                          width: flip ? video?.height : video?.width, height: flip ? video?.width : video?.height,
                          videoStream: videoIndex ?? 0, frameTimes: frameTimes, audio: audio)
         }
@@ -176,6 +176,7 @@ private struct Probe: Decodable {
         let duration: String?
         let avg_frame_rate: String?
         let r_frame_rate: String?
+        let time_base: String?
         let width: Int?
         let height: Int?
         let tags: [String: String]?
