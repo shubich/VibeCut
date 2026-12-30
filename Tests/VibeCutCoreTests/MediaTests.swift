@@ -1,0 +1,127 @@
+import Foundation
+import Testing
+@testable import VibeCutCore
+
+struct MediaTests {
+    let tools = MediaTools()
+
+    @Test func editRenderAndRemux() throws {
+        _ = try tools.executable("ffmpeg")
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "клип (1).mkv")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=2",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "pcm_s16le", source.path], in: dir)
+            let media = try tools.probe(source)
+            #expect(media.frameTimes.count == 48)
+            #expect(media.audio.count == 2)
+
+            var clip = Clip(media: media)
+            clip.inFrame = 5
+            clip.outFrame = 17
+            clip.speed = 2
+            clip.rotation = .clockwise
+            clip.crop.left = 5
+            clip.videoFadeIn = 0.1
+            clip.audio[1].muted = true
+            clip.audio[0].volume = 0.25
+            var singleFrame = Clip(media: media)
+            singleFrame.inFrame = 24
+            singleFrame.outFrame = 25
+            singleFrame.speed = 4
+
+            var project = Project()
+            project.clips = [singleFrame, clip, singleFrame]
+            project.clips[2].id = UUID()
+            project.canvas = .portrait
+            project.resolution = .hd
+            project.fps = 60
+            var layer = AudioLayer(media: try tools.probe(source, indexVideo: false))
+            layer.stream = 1
+            layer.offset = 0.05
+            layer.fadeOut = 0.05
+            project.layers = [layer]
+            let logo = dir.appending(path: "logo.png")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=red@0.5:size=40x20,format=rgba",
+                "-frames:v", "1", "-threads", "1", logo.path], in: dir)
+            project.logo = Logo(url: logo)
+            let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
+            #expect(decoded == project)
+            let output = dir.appending(path: "preview.mp4")
+            try tools.render(decoded, to: output, preview: true)
+            let rendered = try tools.probe(output)
+            #expect(rendered.width == 360)
+            #expect(rendered.height == 640)
+            #expect(rendered.fps == 60)
+            #expect(rendered.frameTimes.count == project.clips.map { project.outputFrames(of: $0) }.reduce(0, +))
+            #expect(abs(rendered.duration - project.duration) < 0.001)
+
+            for format in [Output.mp3, .wav] {
+                let audio = dir.appending(path: "audio.\(format.rawValue)")
+                try tools.render(project, to: audio, as: format)
+                #expect(try tools.probe(audio).audio.count == 1)
+            }
+            let remux = dir.appending(path: "trimmed tracks.mkv")
+            try tools.remux(media, keeping: [1], to: remux)
+            let remuxed = try tools.probe(remux)
+            #expect(remuxed.audio.count == 1)
+            #expect(remuxed.frameTimes == media.frameTimes)
+            #expect(throws: MediaError.self) { try tools.remux(media, keeping: [], to: source) }
+        }
+    }
+
+    @Test func variableFrameRateTrimKeepsSelectedSourceFrames() throws {
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "VFR.mkv")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:size=160x90:rate=30:duration=0.1",
+                "-f", "lavfi", "-i", "color=white:size=160x90:rate=30:duration=0.1",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,setpts=N*N/(30*TB)",
+                "-fps_mode", "vfr", "-c:v", "ffv1", source.path], in: dir)
+            let media = try tools.probe(source)
+            #expect(media.frameTimes.count == 6)
+            #expect(media.frameTimes[4] - media.frameTimes[3] > 0.2)
+            #expect(try tools.still(media, frame: 3).prefix(4) == Data([137, 80, 78, 71]))
+            var project = Project()
+            var clip = Clip(media: media)
+            clip.inFrame = 3
+            clip.outFrame = 4
+            project.clips = [clip]
+            project.fps = 30
+            let output = dir.appending(path: "white.mp4")
+            try tools.render(project, to: output, preview: true)
+            let first = try tools.run("ffmpeg", ["-v", "error", "-i", output.path, "-map", "0:v",
+                "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"], in: dir)
+            #expect(first[180 * 640 + 320] > 240)
+        }
+    }
+
+    @Test func encodingModes() throws {
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "video.mkv")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1",
+                "-c:v", "ffv1", source.path], in: dir)
+            var project = Project()
+            project.resolution = .hd
+            project.clips = [Clip(media: try tools.probe(source))]
+            project.clips[0].stabilization = .basic
+            let result = dir.appending(path: "output.mp4")
+            project.apply(.lossless)
+            try tools.render(project, to: result)
+            #expect(try tools.probe(result).audio.first?.name.contains("alac") == true)
+
+            project.encoding.lossless = false
+            project.encoding.twoPass = true
+            project.encoding.targetMiB = 0.1
+            for codec in [Codec.h264, .hevc, .vp9] {
+                project.encoding.codec = codec
+                try tools.render(project, to: result)
+                #expect(try tools.probe(result).frameTimes.count == 24)
+            }
+            project.encoding.twoPass = false
+            project.encoding.codec = .av1
+            try tools.render(project, to: result)
+            #expect(try tools.probe(result).frameTimes.count == 24)
+        }
+    }
+}

@@ -1,0 +1,239 @@
+import Foundation
+
+public struct Media: Codable, Equatable, Sendable {
+    public let url: URL
+    public let duration: Double
+    public let videoStart: Double
+    public let fps: Double?
+    public let width: Int?
+    public let height: Int?
+    public let videoStream: Int
+    public let frameTimes: [Double]
+    public let audio: [AudioStream]
+
+    public func time(at frame: Int) -> Double {
+        frame == frameTimes.count ? duration : frameTimes[frame]
+    }
+
+    public func frame(at time: Double) -> Int {
+        var low = 0
+        var high = frameTimes.count
+        while low < high {
+            let middle = (low + high) / 2
+            if frameTimes[middle] <= time { low = middle + 1 } else { high = middle }
+        }
+        return max(0, low - 1)
+    }
+}
+
+public struct AudioStream: Codable, Equatable, Identifiable, Sendable {
+    public var id: Int
+    public var name: String
+}
+
+public struct TrackMix: Codable, Equatable, Sendable {
+    public var volume = 1.0
+    public var muted = false
+
+    public init() {}
+}
+
+public struct Crop: Codable, Equatable, Sendable {
+    public var left = 0
+    public var right = 0
+    public var top = 0
+    public var bottom = 0
+
+    public init() {}
+}
+
+public enum Rotation: String, Codable, CaseIterable, Sendable {
+    case none = "0°", clockwise = "90°", half = "180°", counterclockwise = "270°"
+}
+
+public enum Stabilization: String, Codable, CaseIterable, Sendable {
+    case none = "Выкл.", basic = "Deshake", vidstab = "VidStab"
+}
+
+public struct Clip: Codable, Equatable, Identifiable, Sendable {
+    public var id = UUID()
+    public let media: Media
+    public var inFrame = 0
+    public var outFrame: Int
+    public var speed = 1.0
+    public var rotation = Rotation.none
+    public var crop = Crop()
+    public var stabilization = Stabilization.none
+    public var videoFadeIn = 0.0
+    public var videoFadeOut = 0.0
+    public var audioFadeIn = 0.0
+    public var audioFadeOut = 0.0
+    public var audio: [TrackMix]
+
+    public init(media: Media) {
+        self.media = media
+        outFrame = media.frameTimes.count
+        audio = media.audio.map { _ in TrackMix() }
+    }
+
+    public var duration: Double { sourceDuration / speed }
+    public var sourceDuration: Double { media.time(at: outFrame) - media.time(at: inFrame) }
+}
+
+public struct AudioLayer: Codable, Equatable, Identifiable, Sendable {
+    public var id = UUID()
+    public let media: Media
+    public var stream = 0
+    public var offset = 0.0
+    public var mix = TrackMix()
+    public var fadeIn = 0.0
+    public var fadeOut = 0.0
+
+    public init(media: Media) { self.media = media }
+}
+
+public enum Canvas: String, Codable, CaseIterable, Sendable {
+    case landscape = "16:9", portrait = "9:16", square = "1:1"
+
+    public func size(_ resolution: Resolution) -> (width: Int, height: Int) {
+        let short = resolution.rawValue
+        let long = short * 16 / 9
+        switch self {
+        case .landscape: return (long, short)
+        case .portrait: return (short, long)
+        case .square: return (short, short)
+        }
+    }
+}
+
+public enum Resolution: Int, Codable, CaseIterable, Sendable {
+    case hd = 720, fullHD = 1080, ultraHD = 2160
+}
+
+public enum Scaling: String, Codable, CaseIterable, Sendable {
+    case lanczos, bilinear
+}
+
+public enum LogoPosition: String, Codable, CaseIterable, Sendable {
+    case topLeft = "Сверху слева", topRight = "Сверху справа"
+    case bottomLeft = "Снизу слева", bottomRight = "Снизу справа"
+}
+
+public struct Logo: Codable, Equatable, Sendable {
+    public let url: URL
+    public var position = LogoPosition.bottomRight
+
+    public init(url: URL) { self.url = url }
+}
+
+public enum Codec: String, Codable, CaseIterable, Sendable {
+    case h264 = "H.264", hevc = "H.265", vp9 = "VP9", av1 = "AV1"
+}
+
+public enum Preset: String, Codable, CaseIterable, Sendable {
+    case telegram = "Telegram", youtube = "YouTube 1080p", instagram = "Instagram"
+    case compact = "Минимум места", lossless = "Без потерь"
+}
+
+public struct Encoding: Codable, Equatable, Sendable {
+    public var codec = Codec.h264
+    public var hardware = false
+    public var quality = 21
+    public var audioKbps = 160
+    public var lossless = false
+    public var twoPass = false
+    public var targetMiB = 50.0
+
+    public init() {}
+}
+
+public struct HistoryEntry: Codable, Equatable, Identifiable, Sendable {
+    public var id = UUID()
+    public let title: String
+    public var date = Date()
+
+    public init(_ title: String) { self.title = title }
+}
+
+public struct Project: Codable, Equatable, Sendable {
+    public static let supportedVideo = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "flv", "ts", "mpeg", "mpg"]
+    public var version = 1
+    public var clips: [Clip] = []
+    public var layers: [AudioLayer] = []
+    public var canvas = Canvas.landscape
+    public var resolution = Resolution.fullHD
+    public var fps = 0
+    public var scaling = Scaling.lanczos
+    public var logo: Logo?
+    public var encoding = Encoding()
+    public var history: [HistoryEntry] = []
+
+    public init() {}
+
+    public var duration: Double { clips.reduce(0) { $0 + timelineDuration(of: $1) } }
+    public var outputFPS: Double { fps == 0 ? (clips.first?.media.fps ?? 30) : Double(fps) }
+
+    public func outputFrames(of clip: Clip) -> Int {
+        max(1, Int((clip.duration * outputFPS - 0.0001).rounded(.up)))
+    }
+
+    public func timelineDuration(of clip: Clip) -> Double {
+        Double(outputFrames(of: clip)) / outputFPS
+    }
+
+    public mutating func apply(_ preset: Preset) {
+        encoding = Encoding()
+        switch preset {
+        case .telegram:
+            canvas = .landscape; resolution = .hd; fps = 30
+            encoding.quality = 26; encoding.audioKbps = 96
+        case .youtube:
+            canvas = .landscape; resolution = .fullHD; fps = 0
+            encoding.quality = 18; encoding.audioKbps = 192
+        case .instagram:
+            canvas = .portrait; resolution = .fullHD; fps = 30
+            encoding.quality = 20; encoding.audioKbps = 128
+        case .compact:
+            resolution = .hd; fps = 24
+            encoding.codec = .hevc; encoding.quality = 30; encoding.audioKbps = 64
+        case .lossless:
+            encoding.lossless = true
+        }
+    }
+
+    public func validate() throws {
+        guard version == 1, [0, 24, 25, 30, 50, 60].contains(fps),
+              (0...51).contains(encoding.quality), (32...320).contains(encoding.audioKbps),
+              encoding.targetMiB.isFinite, encoding.targetMiB > 0,
+              Set(clips.map(\.id)).count == clips.count, Set(layers.map(\.id)).count == layers.count,
+              logo?.url.isFileURL != false else {
+            throw MediaError.invalid("Некорректные настройки проекта или версия JSON.")
+        }
+        for clip in clips {
+            let media = clip.media
+            let crop = clip.crop
+            guard media.url.isFileURL, let width = media.width, let height = media.height,
+                  (2...32768).contains(width), (2...32768).contains(height),
+                  let fps = media.fps, fps > 0, fps <= 1000,
+                  (0.5...4).contains(clip.speed),
+                  clip.inFrame >= 0, clip.outFrame > clip.inFrame, clip.outFrame <= media.frameTimes.count,
+                  media.videoStream >= 0, media.videoStart.isFinite, media.videoStart >= 0,
+                  media.duration.isFinite, media.duration <= 1_000_000,
+                  media.frameTimes.first == 0, let last = media.frameTimes.last, last < media.duration,
+                  zip(media.frameTimes, media.frameTimes.dropFirst()).allSatisfy({ $0.0 <= $0.1 }),
+                  crop.left >= 0, crop.left <= width - 2, crop.right >= 0, crop.right <= width - crop.left - 2,
+                  crop.top >= 0, crop.top <= height - 2, crop.bottom >= 0, crop.bottom <= height - crop.top - 2,
+                  clip.audio.count == media.audio.count, clip.audio.allSatisfy({ valid($0.volume, limit: 2) }),
+                  [clip.audioFadeIn, clip.audioFadeOut, clip.videoFadeIn, clip.videoFadeOut].allSatisfy({ valid($0) })
+            else { throw MediaError.invalid("Некорректный клип: \(media.url.lastPathComponent).") }
+        }
+        for layer in layers {
+            guard layer.media.url.isFileURL, layer.media.duration.isFinite, layer.media.duration > 0,
+                  layer.media.audio.indices.contains(layer.stream), valid(layer.offset),
+                  valid(layer.fadeIn), valid(layer.fadeOut), valid(layer.mix.volume, limit: 2)
+            else { throw MediaError.invalid("Некорректная аудиодорожка: \(layer.media.url.lastPathComponent).") }
+        }
+    }
+
+    private func valid(_ value: Double, limit: Double = 1_000_000) -> Bool { (0...limit).contains(value) }
+}
