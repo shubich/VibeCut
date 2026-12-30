@@ -218,6 +218,11 @@ struct MediaTests {
             let mp3 = dir.appending(path: "music.mp3")
             try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-b:a", "192k", mp3.path], in: dir)
             #expect(try tools.details(mp3).audio.first?.bitrate == 192_000)
+            // Matroska has no frame table, so its frames are decoded and progress follows the listing.
+            let indexing = Reports()
+            let decoded = try tools.probe(source, progress: { indexing.append($0) })
+            #expect(decoded.frameTimes == media.frameTimes)
+            #expect(indexing.values.allSatisfy { (0...1).contains($0) })
             let encoders = try tools.encoders()
             #expect(encoders.contains("libx264") && encoders.contains("aac") && !encoders.contains("------"))
             let waveform = try tools.waveform(source, stream: 0)

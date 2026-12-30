@@ -365,13 +365,22 @@ final class Editor: ObservableObject {
                 var errors: [String] = []
                 for (index, url) in urls.enumerated() {
                     try Task.checkCancellation()
-                    self?.busy = "Импорт \(index + 1)/\(urls.count): \(url.lastPathComponent)"
+                    let label = "Импорт \(index + 1)/\(urls.count): \(url.lastPathComponent)"
+                    self?.busy = label
+                    // Formats without a frame table are decoded once to find every frame; that can take a while.
+                    let indexing: @Sendable (Double) -> Void = { [weak self] value in
+                        let percent = Int(value * 100)
+                        Task { @MainActor in
+                            guard let self, self.busy?.hasPrefix(label) == true else { return }
+                            self.busy = "\(label) — индексация кадров \(percent)%"
+                        }
+                    }
                     do {
                         let item = try await Self.background {
                             guard url.isFileURL else { throw MediaError.invalid("Поддерживаются только локальные файлы.") }
                             let isVideo = kind == .auto && (Project.supportedVideo.contains(url.pathExtension.lowercased()) ||
                                 UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true)
-                            let item = try tools.probe(url, indexVideo: isVideo)
+                            let item = try tools.probe(url, indexVideo: isVideo, progress: indexing)
                             guard isVideo ? !item.frameTimes.isEmpty : !item.audio.isEmpty else {
                                 throw MediaError.invalid(isVideo ? "Видеодорожка не найдена." : "Аудиодорожка не найдена.")
                             }

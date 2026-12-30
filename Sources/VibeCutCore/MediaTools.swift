@@ -34,11 +34,13 @@ public struct MediaTools: Sendable {
         throw MediaError.missingTool(name)
     }
 
-    public func probe(_ url: URL, indexVideo: Bool = true) throws -> Media {
-        try probe(url, indexVideo: indexVideo, usePacketIndex: true)
+    /// `progress` gets the indexed share of the video, 0...1, while frames have to be decoded.
+    public func probe(_ url: URL, indexVideo: Bool = true, progress: (@Sendable (Double) -> Void)? = nil) throws -> Media {
+        try probe(url, indexVideo: indexVideo, usePacketIndex: true, progress: progress)
     }
 
-    func probe(_ url: URL, indexVideo: Bool = true, usePacketIndex: Bool) throws -> Media {
+    func probe(_ url: URL, indexVideo: Bool = true, usePacketIndex: Bool,
+               progress: (@Sendable (Double) -> Void)? = nil) throws -> Media {
         try inTemporaryDirectory { dir in
             let metadata = try run("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", url.path], in: dir)
             let info = try JSONDecoder().decode(Probe.self, from: metadata)
@@ -63,7 +65,11 @@ public struct MediaTools: Sendable {
                    let packets = try packetIndex(url, video: video, stream: videoIndex, in: dir) {
                     index = packets
                 } else {
-                    index = try decodedIndex(url, stream: videoIndex, in: dir)
+                    // Containers often lack a frame count; duration × rate is close enough for a progress bar.
+                    let expected = Int(video.nb_frames ?? "") ?? Int(((Double(video.duration ?? "") ?? fileDuration)
+                        * (rate(video.avg_frame_rate) ?? rate(video.r_frame_rate) ?? 30)).rounded())
+                    index = try decodedIndex(url, stream: videoIndex, in: dir,
+                                             progress: progress.map { RunProgress(expectedLines: max(1, expected), report: $0) })
                 }
                 frameTimes = index.times
                 indexedStartPTS = index.startPTS
@@ -128,11 +134,12 @@ public struct MediaTools: Sendable {
                           origin: origin, lastDuration: timestamp(last.duration), startPTS: start)
     }
 
-    private func decodedIndex(_ url: URL, stream: Int, in dir: URL) throws -> FrameIndex {
+    private func decodedIndex(_ url: URL, stream: Int, in dir: URL, progress: RunProgress? = nil) throws -> FrameIndex {
+        // Frame threads decode several times faster and report the same timestamps in the same order.
         let listing = try run("ffprobe", [
-            "-v", "error", "-select_streams", "v:\(stream)", "-show_frames",
+            "-v", "error", "-threads", "0", "-select_streams", "v:\(stream)", "-show_frames",
             "-show_entries", "frame=best_effort_timestamp_time,duration_time", "-of", "compact=p=0", url.path
-        ], in: dir)
+        ], in: dir, progress: progress)
         var first: Double?
         var lastDuration: Double?
         var frameTimes: [Double] = []
@@ -309,7 +316,9 @@ public struct MediaTools: Sendable {
         defer { stdout.closeFile(); stderr.closeFile() }
         let process = Process()
         process.executableURL = try executable(name)
-        process.arguments = progress == nil ? args : ["-progress", report.path, "-stats_period", "0.25"] + args
+        process.arguments = progress == nil || progress?.expectedLines != nil ? args
+            : ["-progress", report.path, "-stats_period", "0.25"] + args
+        var bytesPerLine: Double?
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdout
@@ -318,7 +327,17 @@ public struct MediaTools: Sendable {
         process.terminationHandler = { _ in finished.signal() }
         try process.run()
         while finished.wait(timeout: .now() + 0.1) == .timedOut {
-            if let progress, let seconds = Self.encodedSeconds(in: report), progress.duration > 0 {
+            if let progress, let expected = progress.expectedLines {
+                // Listings grow one line per item; the first lines tell how long a line is.
+                let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)?.doubleValue ?? 0
+                if bytesPerLine == nil, size > 2048, let head = try? FileHandle(forReadingFrom: out) {
+                    let sample = (try? head.read(upToCount: 2048)) ?? Data()
+                    try? head.close()
+                    let lines = sample.filter { $0 == 10 }.count
+                    if lines > 0 { bytesPerLine = Double(sample.count) / Double(lines) }
+                }
+                if let bytesPerLine { progress.report(min(0.99, size / bytesPerLine / Double(expected))) }
+            } else if let progress, let seconds = Self.encodedSeconds(in: report), progress.duration > 0 {
                 progress.report(min(1, seconds / progress.duration))
             }
             if Task.isCancelled {
@@ -352,8 +371,10 @@ public struct MediaTools: Sendable {
     }
 }
 
+/// Either FFmpeg's own `-progress` against a duration, or the growth of a listing against an expected line count.
 struct RunProgress {
-    let duration: Double
+    var duration = 0.0
+    var expectedLines: Int?
     let report: (Double) -> Void
 }
 
