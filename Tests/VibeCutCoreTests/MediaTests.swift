@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreGraphics
 import Foundation
 import Testing
 @testable import VibeCutCore
@@ -118,7 +119,7 @@ struct MediaTests {
             #expect(zip(indexed.frameTimes, decoded.frameTimes).allSatisfy { abs($0 - $1) < 0.000_002 })
             #expect(abs(indexed.duration - decoded.duration) < 0.000_002)
             #expect(abs(indexed.videoStart - decoded.videoStart) < 0.000_002)
-            for frame in [1, 9, indexed.frameTimes.count - 1] {
+            for frame in [0, 1, 9, indexed.frameTimes.count - 1] {
                 #expect(try tools.still(indexed, frame: frame) == tools.still(decoded, frame: frame))
             }
             let oldProjectMedia = try JSONEncoder().encode(decoded)
@@ -131,6 +132,31 @@ struct MediaTests {
             #expect(fallback.indexedStartPTS == nil)
             #expect(fallback == (try tools.probe(edited, usePacketIndex: false)))
         }
+    }
+
+    @MainActor @Test func nativeSourcePreviewReadsExactVFRFrames() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "VibeCut-source-test-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer {
+            do { try FileManager.default.removeItem(at: dir) }
+            catch { Issue.record("Could not remove test directory: \(error)") }
+        }
+        let source = dir.appending(path: "adjacent.mov")
+        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:size=160x90:rate=30:duration=0.1",
+            "-f", "lavfi", "-i", "color=white:size=160x90:rate=30:duration=0.1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,setpts=N*N/(30*TB)",
+            "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", source.path], in: dir)
+        let media = try tools.probe(source)
+        let black = try #require(try await NativePreview.sourceFrame(media, frame: 2))
+        let white = try #require(try await NativePreview.sourceFrame(media, frame: 3))
+        let gray = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                         bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
+        let pixel = try #require(gray.data?.assumingMemoryBound(to: UInt8.self))
+        let rect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        gray.draw(black, in: rect)
+        #expect(pixel.pointee < 16)
+        gray.draw(white, in: rect)
+        #expect(pixel.pointee > 240)
     }
 
     @Test func encodingModes() throws {

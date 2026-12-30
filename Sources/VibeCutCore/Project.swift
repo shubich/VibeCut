@@ -13,6 +13,13 @@ public struct Media: Codable, Equatable, Sendable {
     public let frameTimes: [Double]
     public let audio: [AudioStream]
 
+    func indexedPTS(at frame: Int) -> Int64? {
+        guard frameTimes.indices.contains(frame), let start = indexedStartPTS,
+              let tick = timestampTick, tick > 0 else { return nil }
+        let origin = (Double(start) * tick * 1_000_000).rounded() / 1_000_000
+        return Int64(exactly: ((frameTimes[frame] + origin) / tick).rounded())
+    }
+
     public func time(at frame: Int) -> Double {
         frame == frameTimes.count ? duration : frameTimes[frame]
     }

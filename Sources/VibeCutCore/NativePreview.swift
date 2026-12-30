@@ -2,6 +2,38 @@ import AVFoundation
 
 @MainActor
 public enum NativePreview {
+    public static func sourceFrame(_ media: Media, frame: Int) async throws -> CGImage? {
+        guard let pts = media.indexedPTS(at: frame), let start = media.indexedStartPTS,
+              let tick = media.timestampTick, let timescale = Int32(exactly: (1 / tick).rounded()),
+              timescale > 0, abs(Double(timescale) * tick - 1) < 0.000_000_001,
+              media.videoStream == 0 else { return nil }
+        let asset = AVURLAsset(url: media.url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        guard tracks.count == 1, let track = tracks.first,
+              try await track.load(.timeRange).start == CMTime(value: start, timescale: timescale) else { return nil }
+        try Task.checkCancellation()
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 540)
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let time = CMTime(value: pts, timescale: timescale)
+        let image: CGImage? = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage?, Error>) in
+                generator.generateCGImageAsynchronously(for: time) { image, actualTime, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: actualTime == time ? image : nil) }
+                }
+                if Task.isCancelled { generator.cancelAllCGImageGeneration() }
+            }
+        } onCancel: {
+            generator.cancelAllCGImageGeneration()
+        }
+        try Task.checkCancellation()
+        return image
+    }
+
     public static func make(_ project: Project) async throws -> AVPlayerItem? {
         guard project.logo == nil, !project.clips.isEmpty, project.clips.allSatisfy({
             $0.crop == Crop() && $0.stabilization == .none && $0.videoFadeIn == 0 && $0.videoFadeOut == 0

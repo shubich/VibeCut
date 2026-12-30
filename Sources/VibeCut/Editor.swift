@@ -50,7 +50,7 @@ final class Editor: ObservableObject {
     init() {
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, time.seconds.isFinite else { return }
+                guard let self, self.previewMode == .timeline, time.seconds.isFinite else { return }
                 self.playhead = time.seconds
             }
         }
@@ -230,6 +230,7 @@ final class Editor: ObservableObject {
         previewMode = mode
         if mode == .source {
             player.pause()
+            player.currentItem?.cancelPendingSeeks()
             if let (current, frame) = frameAtPlayhead() {
                 selectedClip = current.id
                 selectedLayer = nil
@@ -240,6 +241,7 @@ final class Editor: ObservableObject {
         } else {
             stillTask?.cancel()
             loadingStill = false
+            seek(playhead)
         }
     }
 
@@ -287,9 +289,23 @@ final class Editor: ObservableObject {
         stillTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(90))
-                let data = try await Self.background { try tools.still(media, frame: frame) }
+                let native: CGImage?
+                do {
+                    native = try await NativePreview.sourceFrame(media, frame: frame)
+                } catch {
+                    try Task.checkCancellation()
+                    NSLog("VibeCut: native source frame unavailable: %@", error.localizedDescription)
+                    native = nil
+                }
+                let image: NSImage
+                if let native {
+                    image = NSImage(cgImage: native, size: NSSize(width: native.width, height: native.height))
+                } else {
+                    let data = try await Self.background { try tools.still(media, frame: frame) }
+                    guard let decoded = NSImage(data: data) else { throw MediaError.invalid("Не удалось прочитать кадр.") }
+                    image = decoded
+                }
                 try Task.checkCancellation()
-                guard let image = NSImage(data: data) else { throw MediaError.invalid("Не удалось прочитать кадр.") }
                 self?.still = image
                 self?.loadingStill = false
             } catch is CancellationError {

@@ -160,20 +160,21 @@ public struct MediaTools: Sendable {
         return try inTemporaryDirectory { dir in
             let input = ["-i", media.url.path, "-map", "0:v:\(media.videoStream)"]
             let output = ",scale=960:540:force_original_aspect_ratio=decrease:reset_sar=1"
-            func image(_ seek: [String], selecting expression: String) throws -> Data {
-                try run("ffmpeg", ["-v", "error", "-nostdin"] + seek + input + [
-                    "-vf", "select=\(expression)" + output, "-frames:v", "1", "-threads", "1",
+            func image(_ seek: [String], selecting expression: String, endingAt endPTS: Int64? = nil) throws -> Data {
+                let trim = endPTS.map { "trim=end_pts=\($0)," } ?? ""
+                return try run("ffmpeg", ["-v", "error", "-nostdin"] + seek + input + [
+                    "-vf", trim + "select=\(expression)" + output, "-frames:v", "1", "-threads", "1",
                     "-c:v", "png", "-f", "image2pipe", "-"
                 ], in: dir)
             }
-            if let start = media.indexedStartPTS, let tick = media.timestampTick, tick > 0,
-               let pts = Int64(exactly: ((media.frameTimes[frame] +
-                   (Double(start) * tick * 1_000_000).rounded() / 1_000_000) / tick).rounded()) {
+            if let pts = media.indexedPTS(at: frame), pts >= 0, pts < (1 << 53),
+               let tick = media.timestampTick {
                 let seconds = Double(pts) * tick
-                if seconds.isFinite, seconds > 0.001 {
-                    // Seek just before the target, then accept only its exact presentation timestamp.
-                    let seek = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), seconds - 0.001)
-                    let data = try image(["-seek_timestamp", "1", "-ss", seek, "-copyts"], selecting: "eq(pts\\,\(pts))")
+                if seconds.isFinite {
+                    let seek = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), max(0, seconds - 0.001))
+                    // End the read at the target even if the seek skips that frame.
+                    let data = try image(["-seek_timestamp", "1", "-ss", seek, "-copyts"],
+                                         selecting: "eq(pts\\,\(pts))", endingAt: pts + 1)
                     if !data.isEmpty { return data }
                 }
             }

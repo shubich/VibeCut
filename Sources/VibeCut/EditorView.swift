@@ -161,6 +161,7 @@ struct EditorView: View {
         } else if editor.previewMode == .source {
             if let still = editor.still {
                 Image(nsImage: still).resizable().scaledToFit()
+                    .accessibilityLabel("Исходный кадр")
                     .overlay(alignment: .topTrailing) {
                         if editor.loadingStill {
                             ProgressView().controlSize(.small).colorScheme(.dark)
