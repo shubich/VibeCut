@@ -283,16 +283,16 @@ public struct Project: Codable, Equatable, Sendable {
         switch preset {
         case .telegram:
             canvas = .landscape; resolution = .hd; fps = 30
-            encoding.quality = 26; encoding.audioKbps = 96
+            encoding.quality = QualityLevel.medium.crf(for: .h264); encoding.audioKbps = 96
         case .youtube:
             canvas = .landscape; resolution = .fullHD; fps = 0
-            encoding.quality = 18; encoding.audioKbps = 192
+            encoding.quality = QualityLevel.transparent.crf(for: .h264); encoding.audioKbps = 192
         case .instagram:
             canvas = .portrait; resolution = .fullHD; fps = 30
-            encoding.quality = 20; encoding.audioKbps = 128
+            encoding.quality = QualityLevel.high.crf(for: .h264); encoding.audioKbps = 128
         case .compact:
             resolution = .hd; fps = 24
-            encoding.codec = .hevc; encoding.quality = 30; encoding.audioKbps = 64
+            encoding.codec = .hevc; encoding.quality = QualityLevel.medium.crf(for: .hevc); encoding.audioKbps = 64
         case .lossless:
             encoding.lossless = true
         }

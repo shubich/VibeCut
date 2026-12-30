@@ -8,24 +8,15 @@ struct ExportSheet: View {
     @AppStorage("export.format") private var format = Output.mp4.rawValue
     @State private var encoders: Set<String>?
     @State private var sources: [URL: MediaDetails] = [:]
+    @State private var estimate: Int64?
+    @State private var estimating = false
 
-    private static let qualities = [(16, "Максимальное"), (18, "Высокое"), (21, "Хорошее"), (26, "Среднее"), (30, "Низкое")]
-    private static let bitrates = [64, 96, 128, 160, 192, 256, 320]
+    private var output: Output { Output(rawValue: format) ?? .mp4 }
+    private var project: Project { editor.project }
 
     var body: some View {
-        let output = Output(rawValue: format) ?? .mp4
-        let project = editor.project
-        let size = project.canvas.size(project.resolution)
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Экспорт").font(.title2.weight(.semibold))
-                Text(output == .mp4
-                     ? "\(size.width) × \(size.height) · \(project.outputFPS.formatted(.number.precision(.fractionLength(0...2)))) fps · "
-                        + timecode(project.duration, fps: project.outputFPS)
-                     : "Только звук · " + timecode(project.duration, fps: project.outputFPS))
-                    .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-            }
-            .padding([.horizontal, .top], 20)
+            header.padding([.horizontal, .top], 20).padding(.bottom, 4)
             Form {
                 Section {
                     Picker("Формат", selection: $format) {
@@ -36,13 +27,17 @@ struct ExportSheet: View {
                     .pickerStyle(.segmented)
                 }
                 switch output {
-                case .mp4: video
+                case .mp4:
+                    presetSection
+                    adviceSection
+                    videoSection
+                    if !project.encoding.lossless { Section("Звук") { bitrate } }
                 case .mp3:
                     Section("Звук") { bitrate }
                 case .wav:
                     Section { Text("PCM 16 бит, 48 кГц, стерео. Без сжатия.").foregroundStyle(.secondary) }
                 }
-                if let problem = problem(output) {
+                if let problem {
                     Section { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
                 }
             }
@@ -53,35 +48,170 @@ struct ExportSheet: View {
                 Button("Экспортировать…") {
                     dismiss()
                     // The save panel can't open while the sheet is still on screen.
+                    let output = output
                     DispatchQueue.main.async { editor.export(output) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(problem(output) != nil)
+                .disabled(problem != nil)
             }
             .padding(20)
         }
-        .frame(width: 520, height: 660)
+        .frame(width: 580, height: 740)
         .task {
             let tools = MediaTools()
             encoders = await Task.detached { try? tools.encoders() }.value
         }
         .task {
-            for url in Set(editor.project.clips.map(\.media.url) + editor.project.layers.map(\.media.url)) {
+            for url in Set(project.clips.map(\.media.url) + project.layers.map(\.media.url)) {
                 sources[url] = await MediaPreviews.shared.details(url)
+            }
+        }
+        .task(id: estimateKey) { await updateEstimate() }
+    }
+
+    // MARK: Header
+
+    /// What will come out: frame, rate, codec, length and expected size, next to what went in.
+    private var header: some View {
+        let size = project.canvas.size(project.resolution)
+        let fps = project.outputFPS.formatted(.number.precision(.fractionLength(0...2)))
+        let length = timecode(project.duration, fps: project.outputFPS)
+        let settings = project.encoding
+        let codec = settings.lossless ? "H.264 без потерь" : settings.codec.rawValue + (settings.hardware ? " (VideoToolbox)" : "")
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Экспорт").font(.title2.weight(.semibold))
+            Text(output == .mp4 ? "\(size.width) × \(size.height) · \(fps) fps · \(codec) · \(length)"
+                                : "Только звук · \(output.rawValue.uppercased()) · \(length)")
+                .font(.callout.monospacedDigit())
+            HStack(spacing: 6) {
+                if estimating {
+                    ProgressView().controlSize(.mini)
+                    Text("Оцениваю размер…")
+                } else if let estimate {
+                    Image(systemName: "doc").foregroundStyle(.secondary)
+                    Text("≈ " + Format.size(estimate) + " · " + Format.bitrate(Int(Double(estimate) * 8 / max(0.1, project.duration))))
+                        .monospacedDigit()
+                }
+                if let input = sourceBytes, !estimating, estimate != nil {
+                    Text("· исходники ≈ " + Format.size(input)).foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            if let estimate, let input = sourceBytes, output == .mp4, Double(estimate) > Double(input) * 1.15, !project.encoding.lossless {
+                Label("Файл получится больше исходников, а качество выше исходного не станет. Попробуйте рекомендацию «Компактно».",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
             }
         }
     }
 
-    @ViewBuilder
-    private var video: some View {
-        let settings = editor.project.encoding
-        Section("Видео") {
-            Menu("Пресет") {
-                ForEach(Preset.allCases.filter { advanced || $0 != .lossless }, id: \.self) { preset in
-                    Button(preset.rawValue) { editor.edit("Пресет: \(preset.rawValue)") { $0.apply(preset) } }
+    // MARK: Preset
+
+    private var presetSection: some View {
+        let current = project.matchingPreset
+        return Section("Пресет") {
+            Picker("Пресет", selection: Binding(get: { current?.rawValue ?? "" }, set: { value in
+                guard let preset = Preset(rawValue: value) else { return }
+                editor.edit("Пресет: \(preset.rawValue)") { $0.apply(preset) }
+            })) {
+                Text("Свои настройки").tag("")
+                ForEach(Preset.allCases.filter { advanced || $0 != .lossless || current == .lossless }, id: \.self) {
+                    Text($0.rawValue).tag($0.rawValue)
                 }
             }
-            .help("Меняет формат кадра, разрешение, частоту кадров и сжатие")
+            Text(current?.summary ?? "Настройки изменены вручную. Пресет меняет формат кадра, разрешение, FPS, качество и звук.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Advice
+
+    @ViewBuilder
+    private var adviceSection: some View {
+        Section {
+            if project.clips.allSatisfy({ sources[$0.media.url] != nil }) {
+                ForEach(ExportGoal.allCases, id: \.self) { goal in advice(goal) }
+            } else {
+                HStack { ProgressView().controlSize(.small); Text("Читаю исходники…").foregroundStyle(.secondary) }
+            }
+        } header: {
+            Text("Рекомендации по исходникам")
+        } footer: {
+            Text("Учитывают разрешение, FPS и битрейт исходников. Формат кадра и монтаж не меняются.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private func advice(_ goal: ExportGoal) -> some View {
+        let next = project.recommended(goal, sources: sources, encoders: encoders)
+        let applied = next.resolution == project.resolution && next.fps == project.fps && next.encoding == project.encoding
+        return HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(goal.title).fontWeight(.medium)
+                ForEach(reasons(for: next), id: \.self) { Text("• " + $0) }
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if applied {
+                Label("Применено", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
+            } else {
+                Button("Применить") {
+                    editor.edit("Рекомендация: \(goal.title)") { project in
+                        project.resolution = next.resolution
+                        project.fps = next.fps
+                        project.encoding = next.encoding
+                    }
+                }
+            }
+        }
+    }
+
+    /// Why the recommendation differs from the current settings, in the user's terms.
+    private func reasons(for next: Project) -> [String] {
+        var lines: [String] = []
+        let sharpest = sourceSize
+        if next.resolution != project.resolution {
+            let from = project.canvas.size(project.resolution), to = next.canvas.size(next.resolution)
+            let why = next.resolution.rawValue < project.resolution.rawValue
+                ? "исходники \(sharpest), увеличение добавит вес, а не детали" : "сохранит детали исходников \(sharpest)"
+            lines.append("Разрешение \(from.width)×\(from.height) → \(to.width)×\(to.height): \(why)")
+        }
+        if next.fps != project.fps { lines.append("FPS как у исходников: лишние кадры были бы копиями") }
+        let level = QualityLevel.exact(next.encoding.quality, codec: next.encoding.codec)?.title.lowercased() ?? "CRF \(next.encoding.quality)"
+        if next.encoding.codec != project.encoding.codec {
+            lines.append("\(next.encoding.codec.rawValue), \(level): вид тот же, а файл обычно на 30–50% меньше, чем у H.264")
+        } else {
+            lines.append("\(next.encoding.codec.rawValue), качество «\(level)»")
+        }
+        if next.encoding.audioKbps != project.encoding.audioKbps {
+            lines.append("Звук \(next.encoding.audioKbps) кбит/с: " + (next.encoding.audioKbps < project.encoding.audioKbps
+                ? "больше исходного битрейта звук лучше не станет" : "не хуже исходников"))
+        }
+        if project.encoding.hardware || project.encoding.twoPass || project.encoding.lossless {
+            lines.append("Программное кодирование по качеству: меньше файл при том же виде")
+        }
+        return lines
+    }
+
+    // MARK: Video
+
+    @ViewBuilder
+    private var videoSection: some View {
+        let settings = project.encoding
+        Section("Видео") {
+            Picker("Разрешение", selection: projectBinding(\.resolution, "Изменено разрешение")) {
+                ForEach(Resolution.allCases, id: \.self) { resolution in
+                    let size = project.canvas.size(resolution)
+                    Text("\(size.width) × \(size.height)").tag(resolution)
+                }
+            }
+            if let warning = upscaleWarning {
+                Text(warning).font(.caption).foregroundStyle(.orange)
+            }
+            Picker("Частота кадров", selection: projectBinding(\.fps, "Изменён FPS")) {
+                Text("Как у первого клипа (\(project.outputFPS.formatted(.number.precision(.fractionLength(0...2)))))").tag(0)
+                ForEach([24, 25, 30, 50, 60], id: \.self) { Text("\($0) fps").tag($0) }
+            }
             if advanced || settings.lossless {
                 Toggle("Без потерь после обработки", isOn: encoding(\.lossless, "Изменён режим без потерь"))
             }
@@ -90,25 +220,29 @@ struct ExportSheet: View {
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Picker("Кодек", selection: Binding(get: { settings.codec }, set: { codec in
+                    // Keep the quality step: CRF scales differ between codecs.
+                    let level = QualityLevel.nearest(settings.quality, codec: settings.codec)
                     editor.edit("Изменён кодек", rebuild: false) {
                         $0.encoding.codec = codec
+                        $0.encoding.quality = level.crf(for: codec)
                         if codec != .h264 && codec != .hevc { $0.encoding.hardware = false }
                         if codec == .av1 { $0.encoding.twoPass = false }
                     }
                 })) {
                     ForEach(Codec.allCases, id: \.self) { codec in
-                        Text(available(MediaTools.encoder(for: codec, hardware: false)) ? codec.rawValue : codec.rawValue + " (нет в FFmpeg)")
-                            .tag(codec)
+                        Text(codecTitle(codec)).tag(codec)
                     }
                 }
                 if settings.codec == .h264 || settings.codec == .hevc {
-                    Toggle("Аппаратное кодирование (VideoToolbox)", isOn: Binding(get: { settings.hardware }, set: { useHardware in
+                    Toggle(isOn: Binding(get: { settings.hardware }, set: { useHardware in
                         editor.edit("Изменено аппаратное кодирование", rebuild: false) {
                             $0.encoding.hardware = useHardware
                             if useHardware { $0.encoding.twoPass = false }
                         }
-                    }))
-                    .help("Быстрее и меньше нагружает процессор, но файл обычно больше при том же качестве")
+                    })) {
+                        Text("Аппаратное кодирование (VideoToolbox)")
+                        Text("В несколько раз быстрее, но при том же качестве файл обычно больше.")
+                    }
                 }
                 if (advanced || settings.twoPass) && !settings.hardware && settings.codec != .av1 {
                     Toggle("Два прохода с целевым размером", isOn: encoding(\.twoPass, "Изменено число проходов"))
@@ -119,31 +253,42 @@ struct ExportSheet: View {
                     Text("Размер приблизительный и зависит от кодека и материала.")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Picker("Качество", selection: encoding(\.quality, "Изменено качество")) {
-                        ForEach(Self.qualities, id: \.0) { Text($0.1).tag($0.0) }
-                        if !Self.qualities.contains(where: { $0.0 == settings.quality }) {
-                            Text("Своё (CRF \(settings.quality))").tag(settings.quality)
-                        }
-                    }
-                    if advanced {
-                        IntegerControl(label: "CRF", value: encoding(\.quality, "Изменено сжатие видео"), range: 0...51)
-                        Text("Меньше число — выше качество и больше файл.").font(.caption).foregroundStyle(.secondary)
-                    }
+                    quality(settings)
                 }
             }
             if let hint = videoHint { Text(hint).font(.caption).foregroundStyle(.secondary) }
         }
-        if !settings.lossless {
-            Section("Звук") { bitrate }
-        }
     }
 
     @ViewBuilder
+    private func quality(_ settings: Encoding) -> some View {
+        let level = QualityLevel.exact(settings.quality, codec: settings.codec)
+        Picker("Качество", selection: Binding(get: { level?.rawValue ?? -1 }, set: { value in
+            guard let level = QualityLevel(rawValue: value) else { return }
+            editor.edit("Изменено качество", rebuild: false) { $0.encoding.quality = level.crf(for: $0.encoding.codec) }
+        })) {
+            ForEach(QualityLevel.allCases, id: \.self) { level in
+                Text("\(level.title) · CRF \(level.crf(for: settings.codec))").tag(level.rawValue)
+            }
+            if level == nil { Text("Своё · CRF \(settings.quality)").tag(-1) }
+        }
+        Text((level?.detail ?? "Задано вручную.") + (settings.hardware
+            ? " VideoToolbox не знает CRF: уровень переводится в его шкалу качества."
+            : " CRF — постоянное качество: сложные сцены получают больше битрейта, простые — меньше."))
+            .font(.caption).foregroundStyle(.secondary)
+        if advanced {
+            IntegerControl(label: "CRF вручную", value: encoding(\.quality, "Изменено сжатие видео"), range: 0...51)
+        }
+    }
+
+    // MARK: Audio
+
+    @ViewBuilder
     private var bitrate: some View {
-        let current = editor.project.encoding.audioKbps
+        let current = project.encoding.audioKbps
         Picker("Битрейт AAC / MP3", selection: encoding(\.audioKbps, "Изменён битрейт аудио")) {
-            ForEach(Self.bitrates, id: \.self) { Text("\($0) кбит/с").tag($0) }
-            if !Self.bitrates.contains(current) { Text("\(current) кбит/с").tag(current) }
+            ForEach(Project.audioBitrates, id: \.self) { Text("\($0) кбит/с").tag($0) }
+            if !Project.audioBitrates.contains(current) { Text("\(current) кбит/с").tag(current) }
         }
         let audio = usedAudio
         if !audio.isEmpty {
@@ -152,7 +297,7 @@ struct ExportSheet: View {
                 .font(.caption).foregroundStyle(.secondary)
             if let peak = audio.compactMap(\.bitrate).max() {
                 // The smallest offered bitrate that keeps the best source, capped at 320.
-                let match = Self.bitrates.first { $0 * 1000 >= peak } ?? Self.bitrates.last!
+                let match = Project.audioBitrates.first { $0 * 1000 >= peak } ?? Project.audioBitrates.last!
                 if match != current {
                     Button("Как в исходнике: \(match) кбит/с") {
                         editor.edit("Изменён битрейт аудио", rebuild: false) { $0.encoding.audioKbps = match }
@@ -162,9 +307,10 @@ struct ExportSheet: View {
         }
     }
 
+    // MARK: Sources
+
     /// Audio streams that are heard in the edit, with their source details.
     private var usedAudio: [MediaDetails.Audio] {
-        let project = editor.project
         let clips = project.clips.flatMap { clip in
             clip.audio.enumerated().filter { !$0.element.muted && $0.element.volume > 0 }.compactMap { track in
                 sources[clip.media.url]?.audio.first { $0.id == track.offset }
@@ -177,18 +323,89 @@ struct ExportSheet: View {
     }
 
     private var videoHint: String? {
-        let videos = Set(editor.project.clips.compactMap { sources[$0.media.url]?.video.first }.map { video in
+        let videos = Set(project.clips.compactMap { sources[$0.media.url]?.video.first }.map { video in
             [video.codec.uppercased(), video.width.flatMap { w in video.height.map { "\(w)×\($0)" } }, video.bitrate.map(Format.bitrate)]
                 .compactMap { $0 }.joined(separator: " ")
         })
         return videos.isEmpty ? nil : "В исходниках: " + videos.sorted().joined(separator: ", ") + "."
     }
 
+    /// The largest cropped source picture, as "1280×720".
+    private var sourceSize: String {
+        let sizes = project.clips.map { clip in
+            ((clip.media.width ?? 0) - clip.crop.left - clip.crop.right, (clip.media.height ?? 0) - clip.crop.top - clip.crop.bottom)
+        }
+        guard let largest = sizes.max(by: { $0.0 * $0.1 < $1.0 * $1.1 }) else { return "—" }
+        return "\(largest.0)×\(largest.1)"
+    }
+
+    private var upscaleWarning: String? {
+        let short = project.clips.map { clip in
+            min((clip.media.width ?? 0) - clip.crop.left - clip.crop.right, (clip.media.height ?? 0) - clip.crop.top - clip.crop.bottom)
+        }.max() ?? 0
+        guard short > 0, project.canvas != .square, Double(project.resolution.rawValue) > Double(short) * 1.1 else { return nil }
+        return "Больше исходников (\(sourceSize)): картинка будет растянута, файл тяжелее, а деталей не прибавится."
+    }
+
+    /// Bytes of the source material the edit actually uses, prorated by the used length of each file.
+    private var sourceBytes: Int64? {
+        var total = 0.0
+        for clip in project.clips {
+            guard let size = sources[clip.media.url]?.size, clip.media.duration > 0 else { return nil }
+            total += Double(size) * clip.sourceDuration / clip.media.duration
+        }
+        for layer in project.layers {
+            guard let size = sources[layer.media.url]?.size, layer.media.duration > 0 else { return nil }
+            total += Double(size) * min(layer.length, project.duration) / layer.media.duration
+        }
+        return total > 0 ? Int64(total) : nil
+    }
+
+    // MARK: Estimate
+
+    private var estimateKey: String {
+        let project = project
+        return "\(format)|\(project.encoding)|\(project.resolution)|\(project.fps)|\(project.canvas)|\(project.duration)|"
+            + project.clips.map { "\($0.id)\($0.crop)\($0.speed)" }.joined()
+    }
+
+    /// Re-encodes a few seconds of the edit with the current settings; restarts whenever they change.
+    private func updateEstimate() async {
+        estimating = true
+        estimate = nil
+        do {
+            try await Task.sleep(for: .milliseconds(500))
+            let snapshot = project
+            let output = output
+            let tools = MediaTools()
+            let task = Task.detached(priority: .utility) { try tools.estimateSize(snapshot, as: output) }
+            let bytes = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            estimate = bytes > 0 ? bytes : nil
+            estimating = false
+        } catch {
+            if !Task.isCancelled { estimating = false }
+        }
+    }
+
+    // MARK: Helpers
+
+    private func codecTitle(_ codec: Codec) -> String {
+        let note: String
+        switch codec {
+        case .h264: note = "играет везде"
+        case .hevc: note = "меньше файл, iPhone, Mac, YouTube"
+        case .vp9: note = "для веба"
+        case .av1: note = "самый компактный, медленный"
+        }
+        let missing = encoders.map { !$0.contains(MediaTools.encoder(for: codec, hardware: false)) } ?? false
+        return codec.rawValue + " — " + (missing ? "нет в FFmpeg" : note)
+    }
+
     private func available(_ encoder: String) -> Bool { encoders?.contains(encoder) ?? true }
 
     /// What would make FFmpeg fail before it starts, so the user can pick something else.
-    private func problem(_ output: Output) -> String? {
-        let settings = editor.project.encoding
+    private var problem: String? {
+        let settings = project.encoding
         switch output {
         case .mp4:
             let video = settings.lossless ? "libx264" : MediaTools.encoder(for: settings.codec, hardware: settings.hardware)
@@ -200,6 +417,10 @@ struct ExportSheet: View {
             break
         }
         return nil
+    }
+
+    private func projectBinding<T>(_ key: WritableKeyPath<Project, T>, _ title: String) -> Binding<T> {
+        Binding(get: { editor.project[keyPath: key] }, set: { value in editor.edit(title) { $0[keyPath: key] = value } })
     }
 
     private func encoding<T>(_ key: WritableKeyPath<Encoding, T>, _ title: String) -> Binding<T> {

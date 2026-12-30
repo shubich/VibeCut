@@ -334,6 +334,47 @@ struct MediaTests {
         #expect(CropHandle.at(CGPoint(x: 300, y: 50), in: CGRect(x: 0, y: 0, width: 100, height: 100)) == nil)
     }
 
+    @Test func exportAdviceAndSizeEstimate() throws {
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "clip.mp4")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=12",
+                "-f", "lavfi", "-i", "sine=duration=12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+                source.path], in: dir)
+            var project = Project()
+            project.clips = [Clip(media: try tools.probe(source))]
+            #expect(project.matchingPreset == nil)
+            for preset in Preset.allCases {
+                var copy = project
+                copy.apply(preset)
+                #expect(copy.matchingPreset == preset, "\(preset)")
+            }
+            #expect(QualityLevel.exact(Encoding().quality, codec: .h264) == .high)
+            #expect(QualityLevel.nearest(27, codec: .hevc) == .good)
+
+            // 360p sources never need more than a 720p frame, and 96k audio needs no more than 96k.
+            let details = [source: try tools.details(source)]
+            project.fps = 60
+            let transparent = project.recommended(.transparent, sources: details, encoders: nil)
+            #expect(transparent.resolution == .hd && transparent.encoding.codec == .hevc && transparent.fps == 0)
+            #expect(transparent.encoding.quality == QualityLevel.transparent.crf(for: .hevc))
+            #expect(transparent.encoding.audioKbps == 96)
+            let fallback = project.recommended(.compact, sources: details, encoders: ["libx264"])
+            #expect(fallback.encoding.codec == .h264 && fallback.encoding.quality == QualityLevel.good.crf(for: .h264))
+
+            let piece = project.excerpt(from: 4, length: 2)
+            #expect(abs(piece.duration - 2) < 0.05)
+            #expect(piece.clips[0].inFrame == 100)
+
+            project.fps = 0
+            let estimate = try tools.estimateSize(project, as: .mp4)
+            let output = dir.appending(path: "full.mp4")
+            try tools.render(project, to: output)
+            let actual = try #require(try FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber).doubleValue
+            #expect(abs(Double(estimate) / actual - 1) < 0.35, "estimate \(estimate), actual \(actual)")
+            #expect(try tools.estimateSize(project, as: .wav) == Int64(project.duration * 192_000))
+        }
+    }
+
     @Test func encodingModes() throws {
         try tools.inTemporaryDirectory { dir in
             let source = dir.appending(path: "video.mkv")
