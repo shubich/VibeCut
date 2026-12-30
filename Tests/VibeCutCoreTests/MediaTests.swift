@@ -307,6 +307,33 @@ struct MediaTests {
         }
     }
 
+    @Test func comparisonScoresExportAgainstReference() async throws {
+        let dir = URL.temporaryDirectory.appending(path: "VibeCut-compare-test-\(UUID())")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appending(path: "clip.mp4")
+        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=6",
+            "-f", "lavfi", "-i", "sine=duration=6", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            source.path], in: dir)
+        var project = Project()
+        project.clips = [Clip(media: try tools.probe(source))]
+        var scores: [Double] = []
+        for level in [QualityLevel.transparent, .low] {
+            project.encoding.quality = level.crf(for: .h264)
+            let result = try tools.compare(project, from: 1, length: 2, in: dir)
+            let original = try tools.probe(result.original)
+            let export = try tools.probe(result.export)
+            #expect(original.width == 640 && export.width == 640)
+            #expect(original.frameTimes.count == export.frameTimes.count && export.frameTimes.count == 50)
+            #expect(try await AVURLAsset(url: result.original).load(.isPlayable))
+            #expect(result.exportBytes > 0 && result.start == 1)
+            let ssim = try #require(result.ssim)
+            #expect((0.5...1).contains(ssim))
+            scores.append(result.vmaf ?? ssim * 100)
+        }
+        #expect(scores[0] > scores[1], "\(scores)")
+    }
+
     @Test func frameFollowsTheSourceByDefault() throws {
         func clip(_ width: Int, _ height: Int) -> Clip {
             Clip(media: Media(url: URL(fileURLWithPath: "/tmp/\(width)x\(height).mov"), duration: 1, videoStart: 0, fps: 25,

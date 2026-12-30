@@ -10,12 +10,18 @@ extension MediaTools {
     /// `progress` receives the completed share of the whole render, 0...1, from a background thread.
     public func render(_ project: Project, to destination: URL, as output: Output = .mp4, preview: Bool = false,
                        progress: (@Sendable (Double) -> Void)? = nil) throws {
+        try render(project, to: destination, as: output, preview: preview, reference: false, progress: progress)
+    }
+
+    /// `reference` writes ProRes 422 HQ with PCM sound in MOV: practically lossless, and AVFoundation plays it.
+    func render(_ project: Project, to destination: URL, as output: Output, preview: Bool, reference: Bool,
+                progress: (@Sendable (Double) -> Void)?) throws {
         try project.validate()
         guard !project.clips.isEmpty else { throw MediaError.invalid("Добавьте хотя бы один видеоклип.") }
         let sources = project.clips.map(\.media.url) + project.layers.map(\.media.url) + [project.logo?.url].compactMap { $0 }
         try writeOutput(destination, sources: sources) { pending, dir in
             let video = output == .mp4
-            let twoPass = video && project.encoding.twoPass && !project.encoding.lossless && !preview
+            let twoPass = video && project.encoding.twoPass && !project.encoding.lossless && !preview && !reference
             let analyses = video ? project.clips.filter { $0.stabilization == .vidstab }.count : 0
             let passes = Double(analyses + (twoPass ? 2 : 1))
             var finished = 0.0
@@ -122,6 +128,13 @@ extension MediaTools {
                     picture = graph.add(picture + mark, ["overlay=\(coords):eof_action=repeat"])
                 }
                 let settings = preview ? Encoding() : project.encoding
+                if reference {
+                    try run("ffmpeg", base + inputs + ["-filter_complex", graph.expression, "-map", picture]
+                        + ["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0", "-pix_fmt", "yuv422p10le"]
+                        + audioMap + ["-c:a", "pcm_s16le", "-r", number(fps), "-map_metadata", "-1", "-f", "mov", pending.path],
+                        in: dir, progress: pass(total))
+                    return
+                }
                 if settings.lossless {
                     audioMap += ["-c:a", "alac"]
                 } else {

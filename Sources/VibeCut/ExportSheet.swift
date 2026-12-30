@@ -10,6 +10,7 @@ struct ExportSheet: View {
     @State private var sources: [URL: MediaDetails] = [:]
     @State private var estimate: Int64?
     @State private var estimating = false
+    @State private var comparing = false
 
     private var output: Output { Output(rawValue: format) ?? .mp4 }
     private var project: Project { editor.project }
@@ -67,6 +68,7 @@ struct ExportSheet: View {
             }
         }
         .task(id: estimateKey) { await updateEstimate() }
+        .sheet(isPresented: $comparing) { ComparisonView(project: project, start: editor.playhead) }
     }
 
     // MARK: Header
@@ -97,6 +99,12 @@ struct ExportSheet: View {
                 }
             }
             .font(.callout)
+            if output == .mp4 {
+                Button { comparing = true } label: { Label("Сравнить фрагмент с оригиналом…", systemImage: "rectangle.split.2x1") }
+                    .controlSize(.small)
+                    .help("Кодирует 4 секунды от плейхеда с этими настройками и показывает рядом с исходником")
+                    .disabled(project.clips.isEmpty || problem != nil)
+            }
             if let estimate, let input = sourceBytes, output == .mp4, Double(estimate) > Double(input) * 1.15, !project.encoding.lossless {
                 Label("Файл получится больше исходников, а качество выше исходного не станет. Попробуйте рекомендацию «Компактно».",
                       systemImage: "exclamationmark.triangle.fill")
