@@ -33,6 +33,12 @@ public struct Media: Codable, Equatable, Sendable {
         }
         return max(0, low - 1)
     }
+
+    /// The frame boundary (0...frameTimes.count) closest to a source time.
+    public func boundary(near time: Double) -> Int {
+        let frame = frame(at: time)
+        return abs(self.time(at: frame + 1) - time) < abs(time - self.time(at: frame)) ? frame + 1 : frame
+    }
 }
 
 public struct AudioStream: Codable, Equatable, Identifiable, Sendable {
@@ -87,6 +93,21 @@ public struct Clip: Codable, Equatable, Identifiable, Sendable {
 
     public var duration: Double { sourceDuration / speed }
     public var sourceDuration: Double { media.time(at: outFrame) - media.time(at: inFrame) }
+
+    /// Splits before `frame`; the fade-in stays on the first part and the fade-out on the second.
+    public func split(at frame: Int) -> (Clip, Clip)? {
+        guard frame > inFrame, frame < outFrame else { return nil }
+        var head = self
+        var tail = self
+        tail.id = UUID()
+        head.outFrame = frame
+        head.videoFadeOut = 0
+        head.audioFadeOut = 0
+        tail.inFrame = frame
+        tail.videoFadeIn = 0
+        tail.audioFadeIn = 0
+        return (head, tail)
+    }
 }
 
 public struct AudioLayer: Codable, Equatable, Identifiable, Sendable {
@@ -94,11 +115,51 @@ public struct AudioLayer: Codable, Equatable, Identifiable, Sendable {
     public let media: Media
     public var stream = 0
     public var offset = 0.0
+    /// The used part of the source, in seconds from its start.
+    public var trimStart = 0.0
+    public var trimEnd: Double
     public var mix = TrackMix()
     public var fadeIn = 0.0
     public var fadeOut = 0.0
 
-    public init(media: Media) { self.media = media }
+    public init(media: Media) {
+        self.media = media
+        trimEnd = media.duration
+    }
+
+    public var length: Double { trimEnd - trimStart }
+
+    public func split(at time: Double) -> (AudioLayer, AudioLayer)? {
+        let cut = trimStart + time - offset
+        guard cut > trimStart + 0.001, cut < trimEnd - 0.001 else { return nil }
+        var head = self
+        var tail = self
+        tail.id = UUID()
+        head.trimEnd = cut
+        head.fadeOut = 0
+        tail.trimStart = cut
+        tail.offset = time
+        tail.fadeIn = 0
+        return (head, tail)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, media, stream, offset, trimStart, trimEnd, mix, fadeIn, fadeOut
+    }
+
+    // Projects saved before trimming existed have no trim keys.
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        media = try values.decode(Media.self, forKey: .media)
+        stream = try values.decode(Int.self, forKey: .stream)
+        offset = try values.decode(Double.self, forKey: .offset)
+        trimStart = try values.decodeIfPresent(Double.self, forKey: .trimStart) ?? 0
+        trimEnd = try values.decodeIfPresent(Double.self, forKey: .trimEnd) ?? media.duration
+        mix = try values.decode(TrackMix.self, forKey: .mix)
+        fadeIn = try values.decode(Double.self, forKey: .fadeIn)
+        fadeOut = try values.decode(Double.self, forKey: .fadeOut)
+    }
 }
 
 public enum Canvas: String, Codable, CaseIterable, Sendable {
@@ -182,6 +243,22 @@ public struct Project: Codable, Equatable, Sendable {
     public var duration: Double { clips.reduce(0) { $0 + timelineDuration(of: $1) } }
     public var outputFPS: Double { fps == 0 ? (clips.first?.media.fps ?? 30) : Double(fps) }
 
+    /// Timeline start of every clip, in clip order.
+    public var clipStarts: [Double] {
+        var position = 0.0
+        return clips.map { clip in
+            defer { position += timelineDuration(of: clip) }
+            return position
+        }
+    }
+
+    /// Clip boundaries and audio layer edges, sorted and without duplicates.
+    public var editPoints: [Double] {
+        let total = duration
+        let points = clipStarts + [total] + layers.flatMap { [$0.offset, $0.offset + $0.length] }
+        return Set(points.map { ($0 * 1_000_000).rounded() / 1_000_000 }).sorted()
+    }
+
     func renderSize(maxLongEdge: Int? = nil) -> (width: Int, height: Int) {
         let size = canvas.size(resolution)
         guard let maxLongEdge, max(size.width, size.height) > maxLongEdge else { return size }
@@ -251,6 +328,7 @@ public struct Project: Codable, Equatable, Sendable {
         for layer in layers {
             guard layer.media.url.isFileURL, layer.media.duration.isFinite, layer.media.duration > 0,
                   layer.media.audio.indices.contains(layer.stream), valid(layer.offset),
+                  layer.trimStart >= 0, layer.trimEnd > layer.trimStart, layer.trimEnd <= layer.media.duration + 0.001,
                   valid(layer.fadeIn), valid(layer.fadeOut), valid(layer.mix.volume, limit: 2)
             else { throw MediaError.invalid("Некорректная аудиодорожка: \(layer.media.url.lastPathComponent).") }
         }

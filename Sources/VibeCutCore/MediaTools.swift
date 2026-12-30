@@ -208,19 +208,69 @@ public struct MediaTools: Sendable {
         return try work(dir)
     }
 
+    /// Names of the encoders that this FFmpeg build provides, such as `libx264`.
+    public func encoders() throws -> Set<String> {
+        let listing = try inTemporaryDirectory { dir in try run("ffmpeg", ["-hide_banner", "-nostdin", "-encoders"], in: dir) }
+        let lines = String(decoding: listing, as: UTF8.self).split(whereSeparator: \.isNewline)
+        return Set(lines.drop { !$0.contains("------") }.dropFirst().compactMap { line in
+            line.split(separator: " ", omittingEmptySubsequences: true).dropFirst().first.map(String.init)
+        })
+    }
+
+    /// The FFmpeg encoder that a codec choice needs.
+    public static func encoder(for codec: Codec, hardware: Bool) -> String {
+        switch codec {
+        case .h264: hardware ? "h264_videotoolbox" : "libx264"
+        case .hevc: hardware ? "hevc_videotoolbox" : "libx265"
+        case .vp9: "libvpx-vp9"
+        case .av1: "libsvtav1"
+        }
+    }
+
+    /// Peak level per 1/`perSecond` of a second, 0...1.
+    public func waveform(_ url: URL, stream: Int, perSecond: Int = 100) throws -> [Float] {
+        let window = 40
+        let data = try inTemporaryDirectory { dir in
+            try run("ffmpeg", ["-v", "error", "-nostdin", "-i", url.path, "-map", "0:a:\(stream)", "-vn",
+                "-ac", "1", "-ar", String(perSecond * window), "-c:a", "pcm_s16le", "-f", "s16le", "-"], in: dir)
+        }
+        return data.withUnsafeBytes { raw in
+            let count = raw.count / 2
+            return stride(from: 0, to: count, by: window).map { first in
+                var peak: Int32 = 0
+                for index in first..<min(count, first + window) {
+                    peak = max(peak, abs(Int32(raw.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))))
+                }
+                return Float(peak) / 32768
+            }
+        }
+    }
+
+    /// A small JPEG of the frame shown at `seconds` from the first video frame.
+    public func thumbnail(_ media: Media, at seconds: Double, height: Int) throws -> Data {
+        let start = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), max(0, media.videoStart + seconds))
+        return try inTemporaryDirectory { dir in
+            try run("ffmpeg", ["-v", "error", "-nostdin", "-ss", start, "-i", media.url.path,
+                "-map", "0:v:\(media.videoStream)", "-frames:v", "1", "-vf", "scale=-2:\(height)",
+                "-c:v", "mjpeg", "-f", "image2pipe", "-"], in: dir)
+        }
+    }
+
     @discardableResult
-    func run(_ name: String, _ args: [String], in directory: URL) throws -> Data {
+    func run(_ name: String, _ args: [String], in directory: URL, progress: RunProgress? = nil) throws -> Data {
         try Task.checkCancellation()
         let out = directory.appending(path: "stdout")
         let err = directory.appending(path: "stderr")
+        let report = directory.appending(path: "progress")
         try Data().write(to: out)
         try Data().write(to: err)
+        try Data().write(to: report)
         let stdout = try FileHandle(forWritingTo: out)
         let stderr = try FileHandle(forWritingTo: err)
         defer { stdout.closeFile(); stderr.closeFile() }
         let process = Process()
         process.executableURL = try executable(name)
-        process.arguments = args
+        process.arguments = progress == nil ? args : ["-progress", report.path, "-stats_period", "0.25"] + args
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = stdout
@@ -229,6 +279,9 @@ public struct MediaTools: Sendable {
         process.terminationHandler = { _ in finished.signal() }
         try process.run()
         while finished.wait(timeout: .now() + 0.1) == .timedOut {
+            if let progress, let seconds = Self.encodedSeconds(in: report), progress.duration > 0 {
+                progress.report(min(1, seconds / progress.duration))
+            }
             if Task.isCancelled {
                 process.terminate()
                 if finished.wait(timeout: .now() + 2) == .timedOut {
@@ -239,12 +292,30 @@ public struct MediaTools: Sendable {
             }
         }
         try Task.checkCancellation()
+        if process.terminationStatus == 0 { progress?.report(1) }
         guard process.terminationStatus == 0 else {
             let details = try Data(contentsOf: err).suffix(8192)
             throw MediaError.process(name, String(decoding: details, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return try Data(contentsOf: out, options: .mappedIfSafe)
     }
+
+    /// The last `out_time_us` that FFmpeg wrote to its `-progress` file.
+    private static func encodedSeconds(in file: URL) -> Double? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 0 else { return nil }
+        try? handle.seek(toOffset: size > 1024 ? size - 1024 : 0)
+        guard let tail = try? handle.readToEnd() else { return nil }
+        let line = String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline)
+            .last { $0.hasPrefix("out_time_us=") }
+        return line.flatMap { Double($0.dropFirst("out_time_us=".count)) }.map { $0 / 1_000_000 }
+    }
+}
+
+struct RunProgress {
+    let duration: Double
+    let report: (Double) -> Void
 }
 
 private struct Probe: Decodable {

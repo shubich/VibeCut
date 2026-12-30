@@ -115,9 +115,11 @@ public enum NativePreview {
             let track = tracks[layer.stream]
             let range = try await track.load(.timeRange)
             let offset = time(layer.offset)
-            let length = CMTimeMinimum(range.duration, position - offset)
+            let start = range.start + time(layer.trimStart)
+            let length = CMTimeMinimum(CMTimeMinimum(time(layer.length), range.end - start), position - offset)
+            guard length > .zero else { continue }
             if let parameters = try await addAudio(to: composition, from: track,
-                source: CMTimeRange(start: range.start, duration: length), at: offset, outputDuration: length,
+                source: CMTimeRange(start: start, duration: length), at: offset, outputDuration: length,
                 volume: layer.mix.volume, fadeIn: layer.fadeIn, fadeOut: layer.fadeOut) {
                 audioParameters.append(parameters)
             }

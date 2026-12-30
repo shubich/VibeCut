@@ -7,12 +7,24 @@ public enum Output: String, CaseIterable, Sendable {
 extension MediaTools {
     public static let proxyPreviewLongEdge = 1280
 
-    public func render(_ project: Project, to destination: URL, as output: Output = .mp4, preview: Bool = false) throws {
+    /// `progress` receives the completed share of the whole render, 0...1, from a background thread.
+    public func render(_ project: Project, to destination: URL, as output: Output = .mp4, preview: Bool = false,
+                       progress: (@Sendable (Double) -> Void)? = nil) throws {
         try project.validate()
         guard !project.clips.isEmpty else { throw MediaError.invalid("Добавьте хотя бы один видеоклип.") }
         let sources = project.clips.map(\.media.url) + project.layers.map(\.media.url) + [project.logo?.url].compactMap { $0 }
         try writeOutput(destination, sources: sources) { pending, dir in
             let video = output == .mp4
+            let twoPass = video && project.encoding.twoPass && !project.encoding.lossless && !preview
+            let analyses = video ? project.clips.filter { $0.stabilization == .vidstab }.count : 0
+            let passes = Double(analyses + (twoPass ? 2 : 1))
+            var finished = 0.0
+            func pass(_ duration: Double) -> RunProgress? {
+                guard let progress else { return nil }
+                defer { finished += 1 }
+                let done = finished
+                return RunProgress(duration: duration) { progress((done + $0) / passes) }
+            }
             let fps = project.outputFPS
             let (width, height) = project.renderSize(maxLongEdge: preview ? Self.proxyPreviewLongEdge : nil)
             var graph = FilterGraph()
@@ -34,7 +46,8 @@ extension MediaTools {
                         let stats = "clip-\(index).trf"
                         do {
                             try run("ffmpeg", base + ["-i", clip.media.url.path, "-map", "0:v:\(clip.media.videoStream)",
-                                "-an", "-vf", "\(trim),vidstabdetect=result=\(stats)", "-f", "null", "-"], in: dir)
+                                "-an", "-vf", "\(trim),vidstabdetect=result=\(stats)", "-f", "null", "-"], in: dir,
+                                progress: pass(clip.sourceDuration))
                         } catch let error as MediaError {
                             if error.localizedDescription.contains("No such filter") ||
                                 error.localizedDescription.contains("Filter not found") {
@@ -82,9 +95,10 @@ extension MediaTools {
             for layer in project.layers where !layer.mix.muted && layer.mix.volume > 0 && layer.offset < total {
                 let index = inputs.count / 2
                 inputs += ["-i", layer.media.url.path]
-                let duration = min(layer.media.duration, total - layer.offset)
+                let duration = min(layer.length, total - layer.offset)
                 audioTracks.append(graph.add("[\(index):a:\(layer.stream)]",
-                    [audioFormat, "asetpts=PTS-STARTPTS", "volume=\(number(layer.mix.volume))"]
+                    [audioFormat, "atrim=start=\(number(layer.trimStart)):end=\(number(layer.trimEnd))",
+                     "asetpts=PTS-STARTPTS", "volume=\(number(layer.mix.volume))"]
                     + fitAudio(duration)
                     + fades("afade", in: layer.fadeIn, out: layer.fadeOut, duration: duration)
                     + ["adelay=\(Int((layer.offset * 48000).rounded()))S:all=1"] + fitAudio(total)))
@@ -115,7 +129,7 @@ extension MediaTools {
                 }
                 let common = base + inputs + ["-filter_complex", graph.expression, "-map", picture]
                 let format = ["-r", number(fps), "-movflags", "+faststart", "-map_metadata", "-1", "-f", "mp4", pending.path]
-                if settings.twoPass && !settings.lossless {
+                if twoPass {
                     guard !settings.hardware, settings.codec != .av1 else {
                         throw MediaError.invalid("Два прохода доступны для программных H.264, H.265 и VP9.")
                     }
@@ -126,15 +140,17 @@ extension MediaTools {
                     let codec = encoder(settings, preview: preview) + ["-b:v", String(Int(bps))]
                     let first = graph.expression + ";\(audio)anullsink"
                     let firstPass = base + inputs + ["-filter_complex", first, "-map", picture, "-an"]
-                    try run("ffmpeg", firstPass + codec + passArguments(settings.codec, pass: 1) + ["-r", number(fps), "-f", "null", "-"], in: dir)
-                    try run("ffmpeg", common + codec + passArguments(settings.codec, pass: 2) + audioMap + format, in: dir)
+                    try run("ffmpeg", firstPass + codec + passArguments(settings.codec, pass: 1) + ["-r", number(fps), "-f", "null", "-"],
+                            in: dir, progress: pass(total))
+                    try run("ffmpeg", common + codec + passArguments(settings.codec, pass: 2) + audioMap + format,
+                            in: dir, progress: pass(total))
                 } else {
-                    try run("ffmpeg", common + encoder(settings, preview: preview) + audioMap + format, in: dir)
+                    try run("ffmpeg", common + encoder(settings, preview: preview) + audioMap + format, in: dir, progress: pass(total))
                 }
             } else {
                 audioMap += output == .mp3 ? ["-c:a", "libmp3lame", "-b:a", "\(project.encoding.audioKbps)k"] : ["-c:a", "pcm_s16le"]
                 try run("ffmpeg", base + inputs + ["-filter_complex", graph.expression] + audioMap
-                    + ["-map_metadata", "-1", "-f", output.rawValue, pending.path], in: dir)
+                    + ["-map_metadata", "-1", "-f", output.rawValue, pending.path], in: dir, progress: pass(total))
             }
         }
     }

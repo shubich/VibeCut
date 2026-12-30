@@ -5,6 +5,13 @@ import ImageIO
 import Testing
 @testable import VibeCutCore
 
+private final class Reports: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [Double] = []
+    var values: [Double] { lock.withLock { stored } }
+    func append(_ value: Double) { lock.withLock { stored.append(value) } }
+}
+
 struct MediaTests {
     let tools = MediaTools()
 
@@ -169,6 +176,56 @@ struct MediaTests {
         #expect(pixel.pointee > 240)
     }
 
+    @Test func splitTrimmedLayersAndReportProgress() throws {
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "clip.mkv")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "ffv1", "-c:a", "pcm_s16le", source.path], in: dir)
+            let media = try tools.probe(source)
+            var clip = Clip(media: media)
+            clip.videoFadeIn = 0.2
+            clip.videoFadeOut = 0.3
+            #expect(clip.split(at: clip.inFrame) == nil)
+            let (head, tail) = try #require(clip.split(at: 20))
+            #expect(head.outFrame == 20 && tail.inFrame == 20 && head.id != tail.id)
+            #expect(head.videoFadeOut == 0 && tail.videoFadeIn == 0 && tail.videoFadeOut == 0.3)
+            #expect(media.boundary(near: media.frameTimes[10] + 0.01) == 10)
+            #expect(media.boundary(near: media.frameTimes[10] + 0.03) == 11)
+
+            var layer = AudioLayer(media: try tools.probe(source, indexVideo: false))
+            layer.offset = 0.25
+            layer.trimStart = 0.5
+            layer.trimEnd = 1.5
+            let (first, second) = try #require(layer.split(at: 0.75))
+            #expect(abs(first.length - 0.5) < 0.000_001 && abs(second.trimStart - 1) < 0.000_001 && second.offset == 0.75)
+
+            // Layers saved before trimming existed decode as untrimmed.
+            var legacy = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(layer)) as? [String: Any])
+            legacy["trimStart"] = nil
+            legacy["trimEnd"] = nil
+            let old = try JSONDecoder().decode(AudioLayer.self, from: JSONSerialization.data(withJSONObject: legacy))
+            #expect(old.trimStart == 0 && old.trimEnd == old.media.duration)
+
+            var project = Project()
+            project.clips = [head, tail]
+            project.layers = [layer]
+            #expect(project.editPoints.contains(1.25))
+            let encoders = try tools.encoders()
+            #expect(encoders.contains("libx264") && encoders.contains("aac") && !encoders.contains("------"))
+            let waveform = try tools.waveform(source, stream: 0)
+            #expect(abs(waveform.count - 200) <= 1)
+            #expect(waveform.dropFirst(10).prefix(100).allSatisfy { (0.1...0.2).contains($0) })
+            #expect(try tools.thumbnail(media, at: 1, height: 40).prefix(2) == Data([0xFF, 0xD8]))
+
+            let reports = Reports()
+            let output = dir.appending(path: "audio.wav")
+            try tools.render(project, to: output, as: .wav) { reports.append($0) }
+            #expect(reports.values.last == 1)
+            #expect(zip(reports.values, reports.values.dropFirst()).allSatisfy { $0 <= $1 })
+            #expect(abs(try tools.probe(output).duration - project.duration) < 0.01)
+        }
+    }
+
     @Test func encodingModes() throws {
         try tools.inTemporaryDirectory { dir in
             let source = dir.appending(path: "video.mkv")
@@ -188,8 +245,11 @@ struct MediaTests {
             project.encoding.targetMiB = 0.1
             for codec in [Codec.h264, .hevc, .vp9] {
                 project.encoding.codec = codec
-                try tools.render(project, to: result)
+                let reports = Reports()
+                try tools.render(project, to: result) { reports.append($0) }
                 #expect(try tools.probe(result).frameTimes.count == 24)
+                // Both passes report, each covering half of the bar.
+                #expect(reports.values.contains(0.5) && reports.values.last == 1)
             }
             project.encoding.twoPass = false
             project.encoding.codec = .av1
