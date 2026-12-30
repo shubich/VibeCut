@@ -23,6 +23,72 @@ private struct PlayerSurface: NSViewRepresentable {
     }
 }
 
+private struct WorkspaceSplit<Preview: View, Timeline: View>: NSViewRepresentable {
+    let preview: Preview
+    let timeline: Timeline
+
+    @MainActor final class Coordinator: NSObject, NSSplitViewDelegate {
+        let preview: NSHostingView<Preview>
+        let timeline: NSHostingView<Timeline>
+        private let previewMinimum: CGFloat = 350
+        private let timelineMinimum: CGFloat = 140
+        private var fraction: CGFloat = 0.78
+        private var lastAutomaticHeight: CGFloat?
+
+        init(preview: Preview, timeline: Timeline) {
+            self.preview = NSHostingView(rootView: preview)
+            self.timeline = NSHostingView(rootView: timeline)
+            self.preview.sizingOptions = []
+            self.timeline.sizingOptions = []
+        }
+
+        func splitView(_ split: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+            let bounds = split.bounds
+            let available = max(0, bounds.height - split.dividerThickness)
+            let previous = preview.frame.height + timeline.frame.height
+            // Keep the user's split, not a temporary clamp from a smaller window.
+            if let lastAutomaticHeight, preview.frame.height != lastAutomaticHeight, previous > 0 {
+                fraction = preview.frame.height / previous
+            }
+            let top = min(max(previewMinimum, (available * fraction).rounded()),
+                          max(0, available - timelineMinimum))
+            lastAutomaticHeight = top
+            let bottom = available - top
+            preview.frame = NSRect(x: 0, y: split.isFlipped ? 0 : bottom + split.dividerThickness,
+                                   width: bounds.width, height: top)
+            timeline.frame = NSRect(x: 0, y: split.isFlipped ? top + split.dividerThickness : 0,
+                                    width: bounds.width, height: bottom)
+        }
+
+        func splitView(_ split: NSSplitView, constrainMinCoordinate position: CGFloat,
+                       ofSubviewAt index: Int) -> CGFloat {
+            max(position, previewMinimum)
+        }
+
+        func splitView(_ split: NSSplitView, constrainMaxCoordinate position: CGFloat,
+                       ofSubviewAt index: Int) -> CGFloat {
+            min(position, split.bounds.height - split.dividerThickness - timelineMinimum)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(preview: preview, timeline: timeline) }
+
+    func makeNSView(context: Context) -> NSSplitView {
+        let split = NSSplitView()
+        split.isVertical = false
+        split.dividerStyle = .thin
+        split.addArrangedSubview(context.coordinator.preview)
+        split.addArrangedSubview(context.coordinator.timeline)
+        split.delegate = context.coordinator
+        return split
+    }
+
+    func updateNSView(_ split: NSSplitView, context: Context) {
+        context.coordinator.preview.rootView = preview
+        context.coordinator.timeline.rootView = timeline
+    }
+}
+
 struct EditorView: View {
     @ObservedObject var editor: Editor
     @State private var remuxClip: Clip?
@@ -33,11 +99,11 @@ struct EditorView: View {
     var body: some View {
         VStack(spacing: 0) {
             HSplitView {
-                VSplitView {
-                    preview.frame(minWidth: 580, maxWidth: .infinity, minHeight: 350, maxHeight: .infinity)
-                    timeline.frame(maxWidth: .infinity, minHeight: 140, idealHeight: 220, alignment: .topLeading)
-                }
-                .frame(minWidth: 580, maxWidth: .infinity, maxHeight: .infinity)
+                WorkspaceSplit(
+                    preview: preview.frame(maxWidth: .infinity, maxHeight: .infinity),
+                    timeline: timeline.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                )
+                .frame(minWidth: 580, maxWidth: .infinity, minHeight: 491, maxHeight: .infinity)
                 inspector.frame(minWidth: 320, idealWidth: 345, maxWidth: 420, maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
