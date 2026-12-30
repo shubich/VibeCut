@@ -35,6 +35,10 @@ public struct MediaTools: Sendable {
     }
 
     public func probe(_ url: URL, indexVideo: Bool = true) throws -> Media {
+        try probe(url, indexVideo: indexVideo, usePacketIndex: true)
+    }
+
+    func probe(_ url: URL, indexVideo: Bool = true, usePacketIndex: Bool) throws -> Media {
         try inTemporaryDirectory { dir in
             let metadata = try run("ffprobe", ["-v", "error", "-show_streams", "-show_format", "-of", "json", url.path], in: dir)
             let info = try JSONDecoder().decode(Probe.self, from: metadata)
@@ -52,31 +56,22 @@ public struct MediaTools: Sendable {
             var duration = fileDuration
             var videoStart = 0.0
             var fps: Double?
+            var indexedStartPTS: Int64?
             if indexVideo, let video, let videoIndex {
-                let listing = try run("ffprobe", [
-                    "-v", "error", "-select_streams", "v:\(videoIndex)", "-show_frames",
-                    "-show_entries", "frame=best_effort_timestamp_time,duration_time", "-of", "compact=p=0", url.path
-                ], in: dir)
-                var first: Double?
-                var lastDuration: Double?
-                for line in String(decoding: listing, as: UTF8.self).split(whereSeparator: \.isNewline) {
-                    let fields = line.split(separator: "|")
-                    guard fields.contains(where: { $0.hasPrefix("best_effort_timestamp_time=") }) else { continue }
-                    guard let pts = field("best_effort_timestamp_time", in: fields), pts.isFinite else {
-                        throw MediaError.invalid("Не удалось получить временные метки кадров: \(url.lastPathComponent).")
-                    }
-                    let origin = first ?? pts
-                    first = origin
-                    frameTimes.append(pts - origin)
-                    lastDuration = field("duration_time", in: fields)
+                let index: FrameIndex
+                if usePacketIndex, info.format?.format_name?.split(separator: ",").contains("mov") == true,
+                   let packets = try packetIndex(url, video: video, stream: videoIndex, in: dir) {
+                    index = packets
+                } else {
+                    index = try decodedIndex(url, stream: videoIndex, in: dir)
                 }
-                guard let first, let last = frameTimes.last else {
-                    throw MediaError.invalid("Не найдены декодируемые видеокадры: \(url.lastPathComponent).")
-                }
-                videoStart = max(0, first - containerStart)
+                frameTimes = index.times
+                indexedStartPTS = index.startPTS
+                videoStart = max(0, index.origin - containerStart)
                 fps = rate(video.avg_frame_rate) ?? rate(video.r_frame_rate)
+                let last = frameTimes[frameTimes.count - 1]
                 let fallback = fps.map { 1 / $0 } ?? 1 / 30.0
-                duration = last + (lastDuration.flatMap { $0 > 0 ? $0 : nil }
+                duration = last + (index.lastDuration.flatMap { $0 > 0 ? $0 : nil }
                     ?? Double(video.duration ?? "").flatMap { $0 > last ? $0 - last : nil } ?? fallback)
                 if fps == nil { fps = Double(frameTimes.count) / duration }
             }
@@ -86,9 +81,76 @@ public struct MediaTools: Sendable {
                 throw MediaError.invalid("Файл не содержит читаемого видео или аудио: \(url.lastPathComponent).")
             }
             return Media(url: url, duration: duration, videoStart: videoStart, fps: fps, timestampTick: rate(video?.time_base),
-                         width: flip ? video?.height : video?.width, height: flip ? video?.width : video?.height,
-                         videoStream: videoIndex ?? 0, frameTimes: frameTimes, audio: audio)
+                         indexedStartPTS: indexedStartPTS, width: flip ? video?.height : video?.width,
+                         height: flip ? video?.width : video?.height, videoStream: videoIndex ?? 0,
+                         frameTimes: frameTimes, audio: audio)
         }
+    }
+
+    private struct FrameIndex {
+        let times: [Double]
+        let origin: Double
+        let lastDuration: Double?
+        var startPTS: Int64? = nil
+    }
+
+    private func packetIndex(_ url: URL, video: Probe.Stream, stream: Int, in dir: URL) throws -> FrameIndex? {
+        guard video.codec_name == "h264" || video.codec_name == "hevc",
+              let count = Int(video.nb_frames ?? ""), count > 0,
+              let start = video.start_pts, start >= 0, let duration = video.duration_ts, duration > 0,
+              let tick = rate(video.time_base), tick.isFinite, tick >= 0.000_001 else { return nil }
+        let (end, overflow) = start.addingReportingOverflow(duration)
+        guard !overflow, end < (1 << 53) else { return nil }
+        let listing = try run("ffprobe", [
+            "-v", "error", "-select_streams", "v:\(stream)", "-show_packets",
+            "-show_entries", "packet=pts,duration,flags", "-of", "compact=p=0", url.path
+        ], in: dir)
+        var samples: [(pts: Int64, duration: Int64)] = []
+        for line in String(decoding: listing, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "|")
+            guard let flags = field("flags", in: fields), !flags.isEmpty,
+                  flags.allSatisfy({ $0 == "K" || $0 == "_" }),
+                  !samples.isEmpty || flags.contains("K"),
+                  let pts = field("pts", in: fields).flatMap({ Int64($0) }), pts >= start, pts < end,
+                  let duration = field("duration", in: fields).flatMap({ Int64($0) }),
+                  duration > 0, duration <= end - pts else { return nil }
+            samples.append((pts, duration))
+        }
+        guard samples.count == count else { return nil }
+        // B-frames are stored in decode order, not in the order shown to the user.
+        samples.sort { $0.pts < $1.pts }
+        guard samples.first?.pts == start, let last = samples.last, last.pts + last.duration == end,
+              zip(samples, samples.dropFirst()).allSatisfy({ $0.pts < $1.pts }) else { return nil }
+        // Match FFprobe's decoded time fields, including rounding before subtracting the origin.
+        func timestamp(_ pts: Int64) -> Double { (Double(pts) * tick * 1_000_000).rounded() / 1_000_000 }
+        let origin = timestamp(start)
+        return FrameIndex(times: samples.map { timestamp($0.pts) - origin },
+                          origin: origin, lastDuration: timestamp(last.duration), startPTS: start)
+    }
+
+    private func decodedIndex(_ url: URL, stream: Int, in dir: URL) throws -> FrameIndex {
+        let listing = try run("ffprobe", [
+            "-v", "error", "-select_streams", "v:\(stream)", "-show_frames",
+            "-show_entries", "frame=best_effort_timestamp_time,duration_time", "-of", "compact=p=0", url.path
+        ], in: dir)
+        var first: Double?
+        var lastDuration: Double?
+        var frameTimes: [Double] = []
+        for line in String(decoding: listing, as: UTF8.self).split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "|")
+            guard let timestamp = field("best_effort_timestamp_time", in: fields) else { continue }
+            guard let pts = Double(timestamp), pts.isFinite else {
+                throw MediaError.invalid("Не удалось получить временные метки кадров: \(url.lastPathComponent).")
+            }
+            let origin = first ?? pts
+            first = origin
+            frameTimes.append(pts - origin)
+            lastDuration = field("duration_time", in: fields).flatMap { Double($0) }
+        }
+        guard let first else {
+            throw MediaError.invalid("Не найдены декодируемые видеокадры: \(url.lastPathComponent).")
+        }
+        return FrameIndex(times: frameTimes, origin: first, lastDuration: lastDuration)
     }
 
     public func still(_ media: Media, frame: Int) throws -> Data {
@@ -96,14 +158,33 @@ public struct MediaTools: Sendable {
             throw MediaError.invalid("Номер кадра вне диапазона.")
         }
         return try inTemporaryDirectory { dir in
-            try run("ffmpeg", ["-v", "error", "-nostdin", "-i", media.url.path, "-map", "0:v:\(media.videoStream)",
-                "-vf", "select=eq(n\\,\(frame)),scale=960:540:force_original_aspect_ratio=decrease:reset_sar=1",
-                "-frames:v", "1", "-threads", "1", "-c:v", "png", "-f", "image2pipe", "-"], in: dir)
+            let input = ["-i", media.url.path, "-map", "0:v:\(media.videoStream)"]
+            let output = ",scale=960:540:force_original_aspect_ratio=decrease:reset_sar=1"
+            func image(_ seek: [String], selecting expression: String) throws -> Data {
+                try run("ffmpeg", ["-v", "error", "-nostdin"] + seek + input + [
+                    "-vf", "select=\(expression)" + output, "-frames:v", "1", "-threads", "1",
+                    "-c:v", "png", "-f", "image2pipe", "-"
+                ], in: dir)
+            }
+            if let start = media.indexedStartPTS, let tick = media.timestampTick, tick > 0,
+               let pts = Int64(exactly: ((media.frameTimes[frame] +
+                   (Double(start) * tick * 1_000_000).rounded() / 1_000_000) / tick).rounded()) {
+                let seconds = Double(pts) * tick
+                if seconds.isFinite, seconds > 0.001 {
+                    // Seek just before the target, then accept only its exact presentation timestamp.
+                    let seek = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), seconds - 0.001)
+                    let data = try image(["-seek_timestamp", "1", "-ss", seek, "-copyts"], selecting: "eq(pts\\,\(pts))")
+                    if !data.isEmpty { return data }
+                }
+            }
+            let data = try image([], selecting: "eq(n\\,\(frame))")
+            guard !data.isEmpty else { throw MediaError.invalid("Не удалось декодировать кадр \(frame + 1).") }
+            return data
         }
     }
 
-    private func field(_ key: String, in fields: [Substring]) -> Double? {
-        fields.first { $0.hasPrefix(key + "=") }.flatMap { Double($0.dropFirst(key.count + 1)) }
+    private func field(_ key: String, in fields: [Substring]) -> Substring? {
+        fields.first { $0.hasPrefix(key + "=") }?.dropFirst(key.count + 1)
     }
 
     private func rate(_ fraction: String?) -> Double? {
@@ -164,6 +245,7 @@ public struct MediaTools: Sendable {
 
 private struct Probe: Decodable {
     struct Format: Decodable {
+        let format_name: String?
         let duration: String?
         let start_time: String?
     }
@@ -174,6 +256,9 @@ private struct Probe: Decodable {
         let codec_type: String?
         let codec_name: String?
         let duration: String?
+        let start_pts: Int64?
+        let duration_ts: Int64?
+        let nb_frames: String?
         let avg_frame_rate: String?
         let r_frame_rate: String?
         let time_base: String?

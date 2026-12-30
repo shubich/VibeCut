@@ -104,6 +104,35 @@ struct MediaTests {
         }
     }
 
+    @Test func movPacketIndexMatchesDecodedVFRFrames() throws {
+        try tools.inTemporaryDirectory { dir in
+            let source = dir.appending(path: "reordered.mov")
+            try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=4",
+                "-vf", "select=not(eq(n\\,15))", "-fps_mode", "vfr",
+                "-c:v", "libx264", "-g", "24", "-bf", "2", "-x264-params", "b-adapt=0",
+                "-output_ts_offset", "0.25", source.path], in: dir)
+            let indexed = try tools.probe(source)
+            let decoded = try tools.probe(source, usePacketIndex: false)
+            #expect(indexed.indexedStartPTS != nil)
+            #expect(indexed.frameTimes.count == decoded.frameTimes.count)
+            #expect(zip(indexed.frameTimes, decoded.frameTimes).allSatisfy { abs($0 - $1) < 0.000_002 })
+            #expect(abs(indexed.duration - decoded.duration) < 0.000_002)
+            #expect(abs(indexed.videoStart - decoded.videoStart) < 0.000_002)
+            for frame in [1, 9, indexed.frameTimes.count - 1] {
+                #expect(try tools.still(indexed, frame: frame) == tools.still(decoded, frame: frame))
+            }
+            let oldProjectMedia = try JSONEncoder().encode(decoded)
+            #expect(try JSONDecoder().decode(Media.self, from: oldProjectMedia) == decoded)
+
+            let edited = dir.appending(path: "edit-list.mov")
+            try tools.run("ffmpeg", ["-v", "error", "-ss", "0.71", "-i", source.path,
+                "-map", "0:v", "-c", "copy", edited.path], in: dir)
+            let fallback = try tools.probe(edited)
+            #expect(fallback.indexedStartPTS == nil)
+            #expect(fallback == (try tools.probe(edited, usePacketIndex: false)))
+        }
+    }
+
     @Test func encodingModes() throws {
         try tools.inTemporaryDirectory { dir in
             let source = dir.appending(path: "video.mkv")
@@ -151,7 +180,7 @@ struct MediaTests {
         }
     }
 
-    @MainActor @Test func nativePreviewComposesTrimmedClipsWithSound() async throws {
+    @MainActor @Test(arguments: [true, false]) func nativePreviewComposesTrimmedClipsWithSound(usePacketIndex: Bool) async throws {
         let dir = URL.temporaryDirectory.appending(path: "VibeCut-native-test-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer {
@@ -161,7 +190,7 @@ struct MediaTests {
         let source = dir.appending(path: "clip.mp4")
         try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=24:duration=1",
             "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", source.path], in: dir)
-        let media = try tools.probe(source)
+        let media = try tools.probe(source, usePacketIndex: usePacketIndex)
         var project = Project()
         var clip = Clip(media: media)
         clip.inFrame = 6

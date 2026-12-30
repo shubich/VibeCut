@@ -6,6 +6,7 @@ public struct Media: Codable, Equatable, Sendable {
     public let videoStart: Double
     public let fps: Double?
     public let timestampTick: Double?
+    let indexedStartPTS: Int64?
     public let width: Int?
     public let height: Int?
     public let videoStream: Int
