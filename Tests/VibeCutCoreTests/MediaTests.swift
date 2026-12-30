@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
 @testable import VibeCutCore
 
@@ -37,7 +38,7 @@ struct MediaTests {
             project.clips = [singleFrame, clip, singleFrame]
             project.clips[2].id = UUID()
             project.canvas = .portrait
-            project.resolution = .hd
+            project.resolution = .fullHD
             project.fps = 60
             #expect(project.outputFrames(of: clip) == 15)
             var unretimed = Project()
@@ -60,8 +61,8 @@ struct MediaTests {
             let output = dir.appending(path: "preview.mp4")
             try tools.render(decoded, to: output, preview: true)
             let rendered = try tools.probe(output)
-            #expect(rendered.width == 360)
-            #expect(rendered.height == 640)
+            #expect(rendered.width == 720)
+            #expect(rendered.height == 1280)
             #expect(rendered.fps == 60)
             #expect(rendered.frameTimes.count == project.clips.map { project.outputFrames(of: $0) }.reduce(0, +))
             #expect(abs(rendered.duration - project.duration) < 0.001)
@@ -101,7 +102,7 @@ struct MediaTests {
             try tools.render(project, to: output, preview: true)
             let first = try tools.run("ffmpeg", ["-v", "error", "-i", output.path, "-map", "0:v",
                 "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"], in: dir)
-            #expect(first[180 * 640 + 320] > 240)
+            #expect(first[360 * 1280 + 640] > 240)
         }
     }
 
@@ -142,13 +143,20 @@ struct MediaTests {
             catch { Issue.record("Could not remove test directory: \(error)") }
         }
         let source = dir.appending(path: "adjacent.mov")
-        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:size=160x90:rate=30:duration=0.1",
-            "-f", "lavfi", "-i", "color=white:size=160x90:rate=30:duration=0.1",
+        try tools.run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "color=black:size=1440x2560:rate=30:duration=0.1",
+            "-f", "lavfi", "-i", "color=white:size=1440x2560:rate=30:duration=0.1",
             "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,setpts=N*N/(30*TB)",
             "-fps_mode", "vfr", "-c:v", "libx264", "-bf", "0", source.path], in: dir)
         let media = try tools.probe(source)
         let black = try #require(try await NativePreview.sourceFrame(media, frame: 2))
         let white = try #require(try await NativePreview.sourceFrame(media, frame: 3))
+        let fallbackData = try tools.still(media, frame: 3)
+        let png = try #require(CGImageSourceCreateWithData(fallbackData as CFData, nil))
+        let fallback = try #require(CGImageSourceCreateImageAtIndex(png, 0, nil))
+        for image in [black, white, fallback] {
+            #expect(image.width == 1080)
+            #expect(image.height == 1920)
+        }
         let gray = try #require(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
                                          bytesPerRow: 1, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0))
         let pixel = try #require(gray.data?.assumingMemoryBound(to: UInt8.self))
@@ -156,6 +164,8 @@ struct MediaTests {
         gray.draw(black, in: rect)
         #expect(pixel.pointee < 16)
         gray.draw(white, in: rect)
+        #expect(pixel.pointee > 240)
+        gray.draw(fallback, in: rect)
         #expect(pixel.pointee > 240)
     }
 
@@ -223,11 +233,12 @@ struct MediaTests {
         clip.outFrame = 18
         clip.speed = 2
         project.canvas = .portrait
+        project.resolution = .ultraHD
         project.clips = [clip, Clip(media: media)]
         let item = try #require(try await NativePreview.make(project))
         let duration = try await item.asset.load(.duration)
         #expect(abs(duration.seconds - 1.25) < 0.000_01)
-        #expect(item.videoComposition?.renderSize == CGSize(width: 360, height: 640))
+        #expect(item.videoComposition?.renderSize == CGSize(width: 1080, height: 1920))
         #expect(item.videoComposition?.instructions.count == 2)
         #expect(item.audioMix?.inputParameters.count == 2)
 

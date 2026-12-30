@@ -5,6 +5,8 @@ public enum Output: String, CaseIterable, Sendable {
 }
 
 extension MediaTools {
+    public static let proxyPreviewLongEdge = 1280
+
     public func render(_ project: Project, to destination: URL, as output: Output = .mp4, preview: Bool = false) throws {
         try project.validate()
         guard !project.clips.isEmpty else { throw MediaError.invalid("Добавьте хотя бы один видеоклип.") }
@@ -12,11 +14,7 @@ extension MediaTools {
         try writeOutput(destination, sources: sources) { pending, dir in
             let video = output == .mp4
             let fps = project.outputFPS
-            let canvas = project.canvas.size(project.resolution)
-            let longest = max(canvas.width, canvas.height)
-            let factor = preview ? min(1, 640.0 / Double(longest)) : 1
-            let width = Int(Double(canvas.width) * factor / 2) * 2
-            let height = Int(Double(canvas.height) * factor / 2) * 2
+            let (width, height) = project.renderSize(maxLongEdge: preview ? Self.proxyPreviewLongEdge : nil)
             var graph = FilterGraph()
             var inputs: [String] = []
             var videoSegments: [String] = []
@@ -155,7 +153,7 @@ extension MediaTools {
     private var base: [String] { ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"] }
 
     private func encoder(_ settings: Encoding, preview: Bool) -> [String] {
-        if preview { return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "25"] }
+        if preview { return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "21"] }
         if settings.lossless { return ["-c:v", "libx264", "-preset", "fast", "-qp", "0"] }
         let quality = String(settings.quality)
         switch settings.codec {

@@ -153,13 +153,16 @@ public struct MediaTools: Sendable {
         return FrameIndex(times: frameTimes, origin: first, lastDuration: lastDuration)
     }
 
+    static let sourcePreviewLongEdge = 1920
+
     public func still(_ media: Media, frame: Int) throws -> Data {
         guard media.frameTimes.indices.contains(frame) else {
             throw MediaError.invalid("Номер кадра вне диапазона.")
         }
         return try inTemporaryDirectory { dir in
             let input = ["-i", media.url.path, "-map", "0:v:\(media.videoStream)"]
-            let output = ",scale=960:540:force_original_aspect_ratio=decrease:reset_sar=1"
+            let edge = Self.sourcePreviewLongEdge
+            let output = ",scale=w='min(iw,\(edge))':h='min(ih,\(edge))':force_original_aspect_ratio=decrease:reset_sar=1"
             func image(_ seek: [String], selecting expression: String, endingAt endPTS: Int64? = nil) throws -> Data {
                 let trim = endPTS.map { "trim=end_pts=\($0)," } ?? ""
                 return try run("ffmpeg", ["-v", "error", "-nostdin"] + seek + input + [

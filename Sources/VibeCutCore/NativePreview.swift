@@ -15,7 +15,8 @@ public enum NativePreview {
 
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 960, height: 540)
+        let edge = MediaTools.sourcePreviewLongEdge
+        generator.maximumSize = CGSize(width: edge, height: edge)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
         let time = CMTime(value: pts, timescale: timescale)
@@ -44,10 +45,8 @@ public enum NativePreview {
         guard let picture = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { throw MediaError.invalid("Не удалось создать дорожку предпросмотра.") }
         let videoComposition = AVMutableVideoComposition()
-        let canvas = project.canvas.size(.hd)
-        let scale = 640.0 / Double(max(canvas.width, canvas.height))
-        let size = CGSize(width: Int(Double(canvas.width) * scale / 2) * 2,
-                          height: Int(Double(canvas.height) * scale / 2) * 2)
+        let canvas = project.renderSize(maxLongEdge: 1920)
+        let size = CGSize(width: canvas.width, height: canvas.height)
         videoComposition.renderSize = size
         videoComposition.frameDuration = time(1 / project.outputFPS)
         var instructions: [AVVideoCompositionInstructionProtocol] = []

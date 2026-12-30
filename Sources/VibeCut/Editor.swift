@@ -396,7 +396,7 @@ final class Editor: ObservableObject {
         player.replaceCurrentItem(with: item)
         previewReady = true
         seek(playhead)
-        previewStatus = native ? "Нативное превью" : "Прокси · 640 px"
+        previewStatus = native ? "Нативное превью" : "Прокси · до \(MediaTools.proxyPreviewLongEdge) px"
         itemObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             guard item.status == .failed else { return }
             Task { @MainActor in

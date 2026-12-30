@@ -182,6 +182,13 @@ public struct Project: Codable, Equatable, Sendable {
     public var duration: Double { clips.reduce(0) { $0 + timelineDuration(of: $1) } }
     public var outputFPS: Double { fps == 0 ? (clips.first?.media.fps ?? 30) : Double(fps) }
 
+    func renderSize(maxLongEdge: Int? = nil) -> (width: Int, height: Int) {
+        let size = canvas.size(resolution)
+        guard let maxLongEdge, max(size.width, size.height) > maxLongEdge else { return size }
+        let factor = Double(maxLongEdge) / Double(max(size.width, size.height))
+        return (Int(Double(size.width) * factor / 2) * 2, Int(Double(size.height) * factor / 2) * 2)
+    }
+
     public func outputFrames(of clip: Clip) -> Int {
         let frames = clip.duration * outputFPS
         let nearest = frames.rounded()
