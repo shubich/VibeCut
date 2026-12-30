@@ -288,13 +288,13 @@ struct ExportSheet: View {
             }
             if level == nil { Text("Своё · CRF \(settings.quality)").tag(-1) }
         }
-        Text((level?.detail ?? "Задано вручную.") + (settings.hardware
-            ? " VideoToolbox не знает CRF: уровень переводится в его шкалу качества."
-            : " CRF — постоянное качество: сложные сцены получают больше битрейта, простые — меньше."))
-            .font(.caption).foregroundStyle(.secondary)
-        if advanced {
-            IntegerControl(label: "CRF вручную", value: encoding(\.quality, "Изменено сжатие видео"), range: 0...51)
+        CRFSlider(codec: settings.codec, value: settings.quality) { crf in
+            editor.edit("Изменено качество", rebuild: false) { $0.encoding.quality = crf }
         }
+        Text((level?.detail ?? QualityLevel.nearest(settings.quality, codec: settings.codec).detail) + (settings.hardware
+            ? " VideoToolbox не знает CRF: значение переводится в его шкалу качества."
+            : " CRF — постоянное качество: меньше число — лучше картинка и больше файл; +6 примерно вдвое уменьшают размер."))
+            .font(.caption).foregroundStyle(.secondary)
     }
 
     // MARK: Audio
@@ -442,5 +442,40 @@ struct ExportSheet: View {
         Binding(get: { editor.project.encoding[keyPath: key] }, set: { value in
             editor.edit(title, rebuild: false) { $0.encoding[keyPath: key] = value }
         })
+    }
+}
+
+/// Any CRF in the useful range, one step at a time; commits on release so the size estimate restarts once.
+private struct CRFSlider: View {
+    let codec: Codec
+    let value: Int
+    let commit: (Int) -> Void
+    @State private var draft: Double?
+
+    var body: some View {
+        let range = QualityLevel.range(for: codec)
+        let shown = Int((draft ?? Double(value)).rounded())
+        let level = QualityLevel.exact(shown, codec: codec)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text("CRF \(shown)").monospacedDigit().fontWeight(.medium)
+                Text("· " + (level?.title ?? "≈ " + QualityLevel.nearest(shown, codec: codec).title).lowercased())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: Binding(get: { draft ?? Double(min(max(value, range.lowerBound), range.upperBound)) },
+                                  set: { draft = $0.rounded() }),
+                   in: Double(range.lowerBound)...Double(range.upperBound), step: 1) {
+                Text("CRF")
+            } minimumValueLabel: {
+                Text("Лучше").font(.caption)
+            } maximumValueLabel: {
+                Text("Меньше файл").font(.caption)
+            } onEditingChanged: { editing in
+                guard !editing, let draft else { return }
+                self.draft = nil
+                commit(Int(draft))
+            }
+            .labelsHidden()
+        }
     }
 }

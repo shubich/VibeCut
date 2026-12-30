@@ -428,7 +428,8 @@ struct MediaTests {
                 #expect(copy.matchingPreset == preset, "\(preset)")
             }
             #expect(QualityLevel.exact(Encoding().quality, codec: .h264) == .high)
-            #expect(QualityLevel.nearest(27, codec: .hevc) == .good)
+            #expect(QualityLevel.nearest(25, codec: .h264) == .medium)
+            #expect(QualityLevel.allCases.allSatisfy { QualityLevel.range(for: .hevc).contains($0.crf(for: .hevc)) })
 
             // 360p sources never need more than a 720p frame, and 96k audio needs no more than 96k.
             let details = [source: try tools.details(source)]
