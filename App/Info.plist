@@ -8,6 +8,8 @@
     <string>VibeCut</string>
     <key>CFBundleIdentifier</key>
     <string>local.vibecut.app</string>
+    <key>CFBundleIconFile</key>
+    <string>VibeCut.icns</string>
     <key>CFBundleName</key>
     <string>VibeCut</string>
     <key>CFBundlePackageType</key>
